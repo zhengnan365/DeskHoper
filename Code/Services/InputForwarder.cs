@@ -9,12 +9,12 @@ namespace MonitorSwitch.Services;
 /// 1. 钩子回调里绝不能 await 网络。回调跑在专用线程的消息循环上，一卡住本机就是真的敲不动键盘，
 ///    所以只往 Channel 里塞，由另一个线程慢慢发。
 /// 2. 按键的 up 不能丢。丢了 up，对端就是一个一直按住的键。所以键盘通道无界，只对鼠标做合并。
-/// 3. Ctrl+Alt+Q 必须先放行再交还控制权，否则接管中连"退出接管"都打不出来。
+/// 3. 交回热键在钩子内直接停止拦截，再通知界面，不依赖 WM_HOTKEY 或网络。
 public sealed class InputForwarder : IDisposable
 {
-    internal const int EscapeVirtualKey = 0x51; // Q
-    private const int VkControl = 0x11;
-    private const int VkMenu = 0x12;
+    internal const int EscapeVirtualKey = (int)InputShortcut.Release;
+    internal InputShortcutState Shortcuts { get; init; } = new();
+    internal Action<InputShortcut>? SwitchProfile { get; init; }
     private const uint LlmhfInjected = 0x00000001;
     private const uint WmQuit = 0x0012;
 
@@ -265,19 +265,26 @@ public sealed class InputForwarder : IDisposable
     private nint KeyboardCallback(int code, nint wParam, nint lParam)
     {
         if (code < 0 || !IsRunning || Volatile.Read(ref _stopRequested) != 0) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
-        var data = Marshal.PtrToStructure<KeyboardHookData>(lParam);
-        if (IsInjectedKeyboard(data.flags)) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+        var data = Marshal.PtrToStructure<UserInput.KeyboardLlHookStruct>(lParam);
+        if (IsInjectedKeyboard(data.flags, data.dwExtraInfo)) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
         var message = (int)wParam;
         var isDown = message is UserInput.WmKeyDown or UserInput.WmSysKeyDown;
         var isUp = message is UserInput.WmKeyUp or UserInput.WmSysKeyUp;
-        if (isDown && (ushort)data.vkCode == EscapeVirtualKey && IsControlDown && IsAltDown)
-        {
-            _escapePressed();
-            return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
-        }
         if (!isDown && !isUp) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
-        // 没勾"共享键盘"就完全不碰键盘：既不转发也不屏蔽，本机照常打字。
         var vk = (ushort)data.vkCode;
+        // 只共享鼠标时也要能交回。接管前本机按下的修饰键必须在本机抬起。
+        var route = Shortcuts.Process(vk, isDown, injected: false, forwarding: true, out var shortcut);
+        if (route == ShortcutKeyRoute.Local) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+        if (route == ShortcutKeyRoute.Suppress)
+        {
+            if (shortcut is InputShortcut.Desktop or InputShortcut.Laptop) SwitchProfile?.Invoke(shortcut);
+            else if (shortcut is InputShortcut.Release or InputShortcut.Toggle or InputShortcut.ForceLocal)
+            {
+                Dispose();
+                _escapePressed();
+            }
+            return 1;
+        }
         if (!_shareKeyboard() && !_forwardedKeys.ContainsKey(vk)) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
         var key = new KeyboardInput(isDown, (data.flags & UserInput.LlwkhfExtended) != 0, vk, (ushort)data.scanCode);
         if (!_keys.Writer.TryWrite(key)) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
@@ -334,10 +341,9 @@ public sealed class InputForwarder : IDisposable
         _ => 0
     };
 
-    private static bool IsControlDown => (UserInput.GetAsyncKeyState(VkControl) & 0x8000) != 0;
-    private static bool IsAltDown => (UserInput.GetAsyncKeyState(VkMenu) & 0x8000) != 0;
-
-    internal static bool IsInjectedKeyboard(uint flags) => (flags & 0x10) != 0;
+    internal static bool IsInjectedKeyboard(uint flags) => (flags & 0x12) != 0;
+    internal static bool IsInjectedKeyboard(uint flags, nint extraInfo) =>
+        IsInjectedKeyboard(flags) || extraInfo == UserInput.InputEvent.InjectTag;
     private static uint ButtonUp(uint down) => down switch
     {
         UserInput.MouseEventfLeftDown => UserInput.MouseEventfLeftUp,
@@ -366,16 +372,6 @@ public sealed class InputForwarder : IDisposable
         }
         if (_testHooks is not null) _testHooks.RequestStop?.Invoke();
         else if (_win32ThreadId != 0) PostThreadMessage(_win32ThreadId, WmQuit, 0, 0);
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KeyboardHookData
-    {
-        public uint vkCode;
-        public uint scanCode;
-        public uint flags;
-        public uint time;
-        public nint dwExtraInfo;
     }
 
     [StructLayout(LayoutKind.Sequential)]

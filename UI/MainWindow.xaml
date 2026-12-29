@@ -174,7 +174,7 @@
           </StackPanel>
         </Border>
         <ItemsControl ItemsSource="{Binding InputModes}"><ItemsControl.ItemTemplate><DataTemplate>
-          <RadioButton GroupName="InputMode" IsChecked="{Binding IsSelected, Mode=TwoWay}" Style="{StaticResource ModeCard}">
+          <RadioButton GroupName="InputMode" IsChecked="{Binding IsSelected, Mode=OneWay}" Click="InputMode_Click" Style="{StaticResource ModeCard}">
             <Grid VerticalAlignment="Center">
               <Grid Grid.Column="0" VerticalAlignment="Center">
                 <TextBlock Text="{Binding Name}" MouseLeftButtonDown="InputModeName_MouseLeftButtonDown"><TextBlock.ContextMenu><ContextMenu><MenuItem Header="重命名这张卡片" Click="InputModeRename_Click"/></ContextMenu></TextBlock.ContextMenu><TextBlock.Style><Style TargetType="TextBlock" BasedOn="{StaticResource ProfileTitle}"><Setter Property="VerticalAlignment" Value="Center"/><Style.Triggers><DataTrigger Binding="{Binding IsEditingName}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock>
@@ -183,7 +183,10 @@
             </Grid>
           </RadioButton>
         </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
-        <TextBlock Text="选完自动生效，Ctrl + Alt + Q 交回。UAC 和管理员窗口注入不进去。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"/>
+        <TextBlock Text="连接后按 Ctrl+Alt+Shift+Space 切换本机与对端。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"/>
+        <TextBlock Text="Ctrl+Alt+Shift+Esc 强制恢复本机，Ctrl+Alt+Q 也可交回。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"/>
+        <TextBlock Text="UAC 和管理员窗口注入不进去。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"/>
+        <TextBlock x:Name="ShortcutWarning" Visibility="Collapsed" Style="{StaticResource ErrorText}" TextWrapping="Wrap"/>
       </StackPanel>
     </Grid>
     </ScrollViewer>

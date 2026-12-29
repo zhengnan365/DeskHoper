@@ -91,9 +91,8 @@ public partial class MainWindow : Window
         var source = (HwndSource)PresentationSource.FromVisual(this)!;
         _displayEventSource = source;
         source.AddHook(DisplayEventHook);
-        _hotkeys = new HotkeyService(source);
-        RegisterSwitchHotkey(0x31, "Ctrl+Alt+1", () => _viewModel.DesktopSwitchCommand.Execute(null));
-        RegisterSwitchHotkey(0x32, "Ctrl+Alt+2", () => _viewModel.LaptopSwitchCommand.Execute(null));
+        _hotkeys = new HotkeyService(source, _viewModel.Shortcuts, _viewModel.HandleShortcut);
+        RegisterShortcuts();
         _clipboard = new ClipboardService(source);
         _clipboard.LocalTextChanged += text => _ = _viewModel.SendClipboardTextAsync(text);
         _clipboard.TextRejected += message => _viewModel.ReportStatus(message);
@@ -117,10 +116,22 @@ public partial class MainWindow : Window
         _viewModel.ScheduleDisplayRefresh("startup");
     }
 
-    private void RegisterSwitchHotkey(uint key, string label, Action action)
+    private void RegisterShortcuts()
     {
-        if (_hotkeys!.Register(HotkeyService.ModifierKeys.Control | HotkeyService.ModifierKeys.Alt, key, action, out _)) return;
-        var message = $"快捷键 {label} 不可用，可能被其他程序占用。仍可使用界面或托盘切换。";
+        var failures = new List<string>();
+        void Register(InputShortcut key, string label)
+        {
+            if (!_hotkeys!.RegisterShortcut(key)) failures.Add(label);
+        }
+        Register(InputShortcut.Desktop, "Ctrl+Alt+1");
+        Register(InputShortcut.Laptop, "Ctrl+Alt+2");
+        Register(InputShortcut.Release, "Ctrl+Alt+Q");
+        Register(InputShortcut.Toggle, "Ctrl+Alt+Shift+Space");
+        Register(InputShortcut.ForceLocal, "Ctrl+Alt+Shift+Esc");
+        if (failures.Count == 0) return;
+        var message = $"全局快捷键 {string.Join("、", failures)} 不可用，请用界面切换。";
+        ShortcutWarning.Text = message;
+        ShortcutWarning.Visibility = Visibility.Visible;
         _viewModel.ReportStatus(message);
         _ = AppLogger.InfoAsync(message);
     }
@@ -319,6 +330,11 @@ public partial class MainWindow : Window
         else if (e.Key == Key.Escape) { _viewModel.CancelRenameLocalNameCommand.Execute(null); e.Handled = true; }
     }
     private void LocalNameEditor_LostFocus(object sender, RoutedEventArgs e) { if (Mouse.LeftButton != MouseButtonState.Pressed) _viewModel.CommitRenameLocalNameCommand.Execute(null); }
+    private void InputMode_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is RadioButton { DataContext: InputModeViewModel { IsEditingName: false } mode })
+            _viewModel.SelectInputMode(mode);
+    }
     private void InputModeName_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ClickCount == 2 && sender is FrameworkElement element && element.DataContext is InputModeViewModel mode) { mode.BeginRenameCommand.Execute(null); e.Handled = true; }

@@ -473,6 +473,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     private readonly ObservableCollection<InputModeViewModel> _inputModes = [];
+    internal InputShortcutState Shortcuts { get; } = new();
+    private long _armingSelection = -1;
     private InputForwarder? _forwarder;
     private readonly InputControlRequests _inputRequests = new();
     private readonly SemaphoreSlim _inputReleaseGate = new(1, 1);
@@ -497,11 +499,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         InputStatusText = (_isForwarding, _isReceivingInput) switch
         {
-            (true, _) => "已接管：这台的键盘鼠标正转给对端，按 Ctrl + Alt + Q 交回。",
+            (true, _) => "正控制对端，按 Ctrl+Alt+Shift+Space 交回。",
             (false, true) => "已交出：对端正在用它的键盘鼠标操作这台。",
             _ => _activeInputMode?.Mode switch
             {
-                InputMode.LocalControlsPeer => "共用本端键鼠：链路一连上就自动接管。",
+                InputMode.LocalControlsPeer when IsPeerConnected => "共用本端键鼠，点选同一卡片可重新接管。",
+                InputMode.LocalControlsPeer => "共用本端键鼠，连接后自动接管。",
                 InputMode.PeerControlsLocal => "共用远端键鼠：等对面开始。",
                 _ => "各用各的键鼠。"
             }
@@ -513,8 +516,41 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         ReleaseInputCommand = new AsyncRelayCommand(ReleaseInputAsync);
     }
 
-    /// 卡片本身就是单选按钮，选中状态由界面写进来。
-    private void OnInputModeSelected(InputModeViewModel mode) => ObserveInputAsync(() => ApplyInputModeAsync(mode.Index, announce: true));
+    private bool TakingControl => _isForwarding || _forwarder is not null || _inputRequests.HasPending
+        || _armingSelection == Volatile.Read(ref _inputSelectionVersion);
+
+    internal void HandleShortcut(InputShortcut shortcut)
+    {
+        if (_lifetimeCancellation.IsCancellationRequested) return;
+        switch (shortcut)
+        {
+            case InputShortcut.Desktop: DesktopSwitchCommand.Execute(null); break;
+            case InputShortcut.Laptop: LaptopSwitchCommand.Execute(null); break;
+            case InputShortcut.Toggle when !TakingControl:
+                if (!IsPeerConnected)
+                {
+                    InputStatusText = "请先连接对端，再切换键鼠。";
+                    ReportStatus(InputStatusText);
+                    return;
+                }
+                ObserveInputAsync(() => ApplyInputModeAsync((int)InputMode.LocalControlsPeer, announce: true));
+                break;
+            case InputShortcut.Toggle:
+            case InputShortcut.Release:
+            case InputShortcut.ForceLocal:
+                ObserveInputAsync(ReleaseInputAsync);
+                break;
+        }
+    }
+
+    internal void SelectInputMode(InputModeViewModel mode) =>
+        ObserveInputAsync(() => ApplyInputModeAsync(mode.Index, announce: true));
+
+    private void OnInputModeSelected(InputModeViewModel mode)
+    {
+        // Updating the radio buttons during load or mirroring is not a user click.
+        if (!ReferenceEquals(mode, _activeInputMode)) SelectInputMode(mode);
+    }
 
     private static void DispatchInputAction(Action action)
     {
@@ -541,10 +577,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task ApplyInputModeAsync(int index, bool announce)
     {
-        if (_activeInputMode?.Index == index) return;
         var target = _inputModes.FirstOrDefault(candidate => candidate.Index == index);
         if (target is null) return;
+        if (ReferenceEquals(target, _activeInputMode) && (target.Mode == InputMode.Off || TakingControl || IsReceivingInput)) return;
         var selection = Interlocked.Increment(ref _inputSelectionVersion);
+        if (target.Mode == InputMode.LocalControlsPeer) _armingSelection = selection;
+        InputErrorText = null;
         // Release starts synchronously; selection is updated immediately so the last click wins.
         // The sender releases before announcing its mode; echoing another stop could cancel its new arm request.
         var release = ReleaseInputCoreAsync(false, notifyPeer: announce);
@@ -553,16 +591,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _activeInputMode = target;
         foreach (var candidate in _inputModes) candidate.IsSelected = ReferenceEquals(candidate, target);
         RefreshInputStatus();
-        await release;
-        if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
-        await SaveInputModesAsync();
-        if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
-        if (_peerLink is { IsConnected: true } link)
+        try
         {
-            if (announce) await link.SendInputModeAsync(index);
+            // Persist Off even if the peer disconnects before the stop notification completes.
+            await Task.WhenAll(release, SaveInputModesAsync());
             if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
-            if (index == (int)InputMode.LocalControlsPeer) await RequestInputArmAsync();
+            if (_peerLink is { IsConnected: true } link)
+            {
+                if (announce) await link.SendInputModeAsync(index);
+                if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
+                if (target.Mode == InputMode.LocalControlsPeer) await RequestInputArmAsync();
+            }
         }
+        finally { if (_armingSelection == selection) _armingSelection = -1; }
     }
 
     /// 选完卡片就自动开始转发，不用再点一次：两台机器都是同一个人，中间那步确认只会变成麻烦。
@@ -571,6 +612,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var link = _peerLink;
         if (link is null || !link.IsConnected) return;
+        RefreshInputStatus();
         if (_activeInputMode?.Mode != InputMode.LocalControlsPeer || _isForwarding || _forwarder is not null || _inputRequests.HasPending || _lifetimeCancellation.IsCancellationRequested) return;
         InputErrorText = null;
         var request = _inputRequests.Begin();
@@ -582,7 +624,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     /// 对面选"共用本端"，这台自动切到"共用远端"，反过来也一样。对面不用再点一次。
-    /// 但自动切的只是卡片，不是接管：真正开始屏蔽键盘仍要对面点"接管"并拿到这台确认。
+    /// 选中控制端卡片后仍须等接管请求得到确认，才开始拦截本机输入。
     private void OnPeerInputModeChanged(int peerIndex) => ObserveInputAsync(() => ApplyInputModeAsync(peerIndex switch
     {
         (int)InputMode.LocalControlsPeer => (int)InputMode.PeerControlsLocal,
@@ -626,7 +668,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             async mouse => { if (!await link.SendMouseAsync(mouse)) throw new IOException("鼠标输入发送失败。"); Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; },
             () => DispatchInputAction(() => ObserveInputAsync(ReleaseInputAsync)),
             () => _shareKeyboard,
-            () => _shareMouse);
+            () => _shareMouse)
+        {
+            Shortcuts = Shortcuts,
+            SwitchProfile = shortcut => DispatchInputAction(() => HandleShortcut(shortcut))
+        };
         _forwarder = forwarder;
         var result = await forwarder.StartAsync();
         if (!_inputRequests.IsCurrent(generation) || !ReferenceEquals(_forwarder, forwarder) || !ReferenceEquals(_peerLink, link)
@@ -662,7 +708,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         IsForwarding = false;
     }
 
-    private Task ReleaseInputAsync() => ReleaseInputCoreAsync(true);
+    // Manual release clears the saved role so a reconnect cannot arm the keyboard again.
+    private Task ReleaseInputAsync() => _activeInputMode is null or { Mode: InputMode.Off }
+        ? ReleaseInputCoreAsync(true)
+        : ApplyInputModeAsync((int)InputMode.Off, announce: true);
 
     private async Task ReleaseInputCoreAsync(bool invalidateSelection, bool notifyPeer = true)
     {
