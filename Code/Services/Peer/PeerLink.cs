@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -740,7 +740,13 @@ public sealed class PeerLink : IAsyncDisposable
         }
     }
 
-    public async Task<bool> SendFilesAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
+    public Task<bool> SendFilesAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+        SendFilesCoreAsync(paths, fromClipboard: false, cancellationToken);
+
+    public Task<bool> SendClipboardFilesAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+        SendFilesCoreAsync(paths, fromClipboard: true, cancellationToken);
+
+    private async Task<bool> SendFilesCoreAsync(IReadOnlyList<string> paths, bool fromClipboard, CancellationToken cancellationToken)
     {
         await _fileSendGate.WaitAsync(cancellationToken);
         var sources = new List<FileStream>();
@@ -763,7 +769,7 @@ public sealed class PeerLink : IAsyncDisposable
             var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _awaitingDecision[transferId] = decision; _awaitingCommit[transferId] = completion;
-            var offer = new FileOfferPayload(transferId, paths.Select((path, i) => new FileOfferItemPayload(Path.GetFileName(path), sizes[i])).ToList());
+            var offer = new FileOfferPayload(transferId, paths.Select((path, i) => new FileOfferItemPayload(Path.GetFileName(path), sizes[i])).ToList(), fromClipboard);
             started = true;
             await WriteFrameAsync(session.Stream, FrameType.FileHeader, Body(offer), token);
             SendProgress?.Invoke("等待对端接收…");
@@ -810,7 +816,7 @@ public sealed class PeerLink : IAsyncDisposable
         {
             if (string.IsNullOrWhiteSpace(offer.TransferId) || offer.Files is null || offer.Files.Count == 0 || offer.Files.Count > MaxFileCount || offer.Files.Any(f => f.Size < 0)) throw new InvalidDataException("文件声明无效。");
             var files = offer.Files.Select(item => new FileOfferFile(FileNameSafety.Sanitize(item.Name), item.Size)).ToList();
-            var fileOffer = new FileOffer(files);
+            var fileOffer = new FileOffer(files, offer.Clipboard);
             if (fileOffer.TotalBytes <= MaxTotalFileBytes && OfferHandler is { } handler)
                 accepted = await handler(fileOffer).WaitAsync(TimeSpan.FromSeconds(OfferTimeoutSeconds), session.CancellationToken);
             if (accepted)

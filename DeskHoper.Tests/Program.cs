@@ -27,6 +27,7 @@ static async Task RunInputTestsAsync()
     await InputShortcutTests.RunAsync();
     await InputSessionTests.RunAsync();
     await InputLoopbackTests.RunAsync();
+    await ClipboardFileTests.RunAsync();
 }
 
 var failures = new List<string>();

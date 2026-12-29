@@ -96,6 +96,7 @@ public partial class MainWindow : Window
         RegisterShortcuts();
         _clipboard = new ClipboardService(source);
         _clipboard.LocalTextChanged += text => _ = _viewModel.SendClipboardTextAsync(text);
+        _clipboard.LocalFilesChanged += paths => _ = _viewModel.HandleLocalClipboardFilesChangedAsync(paths);
         _clipboard.TextRejected += message => _viewModel.ReportStatus(message);
         // 对端内容来自后台线程。这里不用 Progress<T>：它在 SourceInitialized 阶段抓到的同步上下文不可靠，
         // 实测回调会被静默丢掉；显式切回 Dispatcher 才保证在 UI 线程上执行。
@@ -170,6 +171,7 @@ public partial class MainWindow : Window
     }
     private bool AskFileOffer(FileOffer offer)
     {
+        if (offer.FromClipboard && _viewModel.AutoSyncClipboardFiles) return true;
         if (_viewModel.AutoAcceptFiles) return true;
         var editor = new FileOfferViewModel(offer, _viewModel.ReceiveDirectory, autoAcceptEnabled: true);
         if (new FileReceiveWindow { Owner = this, DataContext = editor }.ShowDialog() != true) return false;

@@ -89,7 +89,10 @@
         </Border>
         <Grid Margin="0,0,0,8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock Text="传文件" Style="{StaticResource SectionTitle}" VerticalAlignment="Center"/>
-          <CheckBox Grid.Column="2" Content="自动接收，不再询问" IsChecked="{Binding AutoAcceptFiles}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <CheckBox Content="复制文件时自动同步到对端" IsChecked="{Binding AutoSyncClipboardFiles}" Margin="0,0,12,0"/>
+            <CheckBox Content="自动接收，不再询问" IsChecked="{Binding AutoAcceptFiles}"/>
+          </StackPanel>
         </Grid>
         <Border Style="{StaticResource SharingCard}">
           <StackPanel>

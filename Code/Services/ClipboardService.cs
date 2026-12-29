@@ -29,7 +29,7 @@ public sealed class ClipboardService : IDisposable
     public ClipboardService(HwndSource source)
     {
         _source = source;
-        _coordinator = new ClipboardCoordinator(ReadText, GetClipboardSequenceNumber,
+        _coordinator = new ClipboardCoordinator(ReadClipboard, GetClipboardSequenceNumber,
             text => Clipboard.SetText(text), paths =>
             {
                 var collection = new StringCollection();
@@ -37,12 +37,14 @@ public sealed class ClipboardService : IDisposable
                 Clipboard.SetFileDropList(collection);
             });
         _coordinator.LocalTextChanged += text => LocalTextChanged?.Invoke(text);
+        _coordinator.LocalFilesChanged += paths => LocalFilesChanged?.Invoke(paths);
         _coordinator.Rejected += text => TextRejected?.Invoke(text);
         source.AddHook(WndProc);
         User32.AddClipboardFormatListener(source.Handle);
     }
 
     public event Action<string>? LocalTextChanged;
+    public event Action<IReadOnlyList<string>>? LocalFilesChanged;
     public event Action<string>? TextRejected;
     private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
@@ -88,9 +90,17 @@ public sealed class ClipboardService : IDisposable
         catch (Exception ex) { await AppLogger.ErrorAsync("Clipboard operation failed", ex); }
     }
 
-    private static ClipboardRead ReadText()
+    private static ClipboardRead ReadClipboard()
     {
-        try { return new(true, Clipboard.ContainsText() ? Clipboard.GetText() : null); }
+        try
+        {
+            // 资源管理器复制文件时优先按文件列表处理，不再额外发送可能被系统合成的文本。
+            IReadOnlyList<string> files = Array.Empty<string>();
+            if (Clipboard.ContainsFileDropList())
+                files = Clipboard.GetFileDropList().Cast<string>().Where(path => !string.IsNullOrWhiteSpace(path)).ToList();
+            var text = files.Count == 0 && Clipboard.ContainsText() ? Clipboard.GetText() : null;
+            return new(true, text, files);
+        }
         catch { return new(false, null); }
     }
 
@@ -111,7 +121,7 @@ public sealed class ClipboardService : IDisposable
     [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
 }
 
-internal readonly record struct ClipboardRead(bool Success, string? Text);
+internal readonly record struct ClipboardRead(bool Success, string? Text, IReadOnlyList<string>? Files = null);
 
 /// UI-independent retry/state core. Tests supply an in-memory clipboard and a controllable delay.
 internal sealed class ClipboardCoordinator : IDisposable
@@ -123,6 +133,7 @@ internal sealed class ClipboardCoordinator : IDisposable
     private readonly Func<CancellationToken, Task> _delay;
     private readonly CancellationTokenSource _lifetime = new();
     private string? _lastKnownText;
+    private string? _lastKnownFilesSignature;
     private long _generation;
     private readonly object _writeGate = new();
     private bool _writingRemote;
@@ -136,6 +147,7 @@ internal sealed class ClipboardCoordinator : IDisposable
         _delay = delay ?? (token => Task.Delay(80, token));
     }
     internal event Action<string>? LocalTextChanged;
+    internal event Action<IReadOnlyList<string>>? LocalFilesChanged;
     internal event Action<string>? Rejected;
     private bool Current(long generation) => Volatile.Read(ref _disposed) == 0 && generation == Volatile.Read(ref _generation);
     internal void CancelPendingOperations() { lock (_writeGate) Interlocked.Increment(ref _generation); }
@@ -151,17 +163,24 @@ internal sealed class ClipboardCoordinator : IDisposable
         var result = await ReadWithRetryAsync(generation);
         if (!Current(generation) || !result.Success) return;
         var changed = ClipboardSyncPolicy.HasChanged(result.Text, _lastKnownText);
+        var files = result.Files ?? Array.Empty<string>();
+        var filesChanged = ClipboardFilePolicy.HasChanged(files, _lastKnownFilesSignature);
         _lastKnownText = result.Text; // A successful empty clipboard clears the baseline; a failed read never does.
-        if (baseline || !changed) return;
-        if (ClipboardSyncPolicy.IsTooLong(result.Text))
-            Rejected?.Invoke($"剪贴板内容超过 {ClipboardSyncPolicy.MaxTextLength / 1024} KB，没有同步。");
-        else LocalTextChanged?.Invoke(result.Text!);
+        _lastKnownFilesSignature = ClipboardFilePolicy.Signature(files);
+        if (baseline) return;
+        if (changed)
+        {
+            if (ClipboardSyncPolicy.IsTooLong(result.Text))
+                Rejected?.Invoke($"剪贴板内容超过 {ClipboardSyncPolicy.MaxTextLength / 1024} KB，没有同步。");
+            else LocalTextChanged?.Invoke(result.Text!);
+        }
+        if (filesChanged) LocalFilesChanged?.Invoke(files);
     }
 
-    internal Task ApplyRemoteTextAsync(string text) => WriteRemoteAsync(text, () => _setText(text));
-    internal Task ApplyRemoteFilesAsync(IReadOnlyList<string> paths) => WriteRemoteAsync(null, () => _setFiles(paths));
+    internal Task ApplyRemoteTextAsync(string text) => WriteRemoteAsync(text, null, () => _setText(text));
+    internal Task ApplyRemoteFilesAsync(IReadOnlyList<string> paths) => WriteRemoteAsync(null, paths, () => _setFiles(paths));
 
-    private async Task WriteRemoteAsync(string? remoteText, Action write)
+    private async Task WriteRemoteAsync(string? remoteText, IReadOnlyList<string>? remoteFiles, Action write)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
         var generation = Interlocked.Increment(ref _generation);
@@ -173,6 +192,13 @@ internal sealed class ClipboardCoordinator : IDisposable
         if (remoteText != null && string.Equals(existing.Text, remoteText, StringComparison.Ordinal))
         {
             _lastKnownText = remoteText;
+            _lastKnownFilesSignature = string.Empty;
+            return;
+        }
+        if (remoteFiles is not null && string.Equals(ClipboardFilePolicy.Signature(existing.Files), ClipboardFilePolicy.Signature(remoteFiles), StringComparison.Ordinal))
+        {
+            _lastKnownText = existing.Text;
+            _lastKnownFilesSignature = ClipboardFilePolicy.Signature(remoteFiles);
             return;
         }
         for (var attempt = 0; attempt < Attempts && Current(generation); attempt++)
@@ -186,7 +212,17 @@ internal sealed class ClipboardCoordinator : IDisposable
                     _writingRemote = true;
                     try { write(); }
                     finally { _writingRemote = false; }
-                    _lastKnownText = remoteText; // Suppress the notification only after a successful write.
+                    // Suppress the notification only after a successful write.
+                    if (remoteFiles is null)
+                    {
+                        _lastKnownText = remoteText;
+                        _lastKnownFilesSignature = string.Empty;
+                    }
+                    else
+                    {
+                        _lastKnownText = null;
+                        _lastKnownFilesSignature = ClipboardFilePolicy.Signature(remoteFiles);
+                    }
                 }
                 return;
             }

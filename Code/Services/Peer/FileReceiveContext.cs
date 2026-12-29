@@ -3,11 +3,11 @@
 namespace MonitorSwitch.Services;
 
 public sealed record FileOfferFile(string Name, long Size);
-public sealed record FileOffer(IReadOnlyList<FileOfferFile> Files)
+public sealed record FileOffer(IReadOnlyList<FileOfferFile> Files, bool FromClipboard = false)
 {
     public long TotalBytes => Files.Aggregate(0L, (total, file) => checked(total + file.Size));
 }
-internal sealed record FileOfferPayload(string TransferId, List<FileOfferItemPayload> Files);
+internal sealed record FileOfferPayload(string TransferId, List<FileOfferItemPayload> Files, bool Clipboard = false);
 internal sealed record FileOfferItemPayload(string Name, long Size);
 internal sealed record FileDecisionPayload(string TransferId, bool Accepted);
 internal sealed record FileEndPayload(string TransferId);

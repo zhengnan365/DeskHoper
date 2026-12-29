@@ -444,6 +444,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         EditableLocalName = settings.LocalName;
         _autoAcceptFiles = settings.AutoAcceptFiles;
         OnPropertyChanged(nameof(AutoAcceptFiles));
+        LoadClipboardFileSettings(settings);
         ReceiveDirectory = PeerLink.ResolveReceiveDirectory(settings.ReceiveDirectory);
         OnPropertyChanged(nameof(IsReceiveDirectoryCustom));
         if (string.IsNullOrEmpty(_peerHost)) PeerHost = settings.LastPeerHost ?? string.Empty;

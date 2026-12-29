@@ -9,6 +9,7 @@ public sealed record PeerSettings
     public string? LastPeerHost { get; init; }
     public int? LastPeerPort { get; init; }
     public bool AutoAcceptFiles { get; init; }
+    public bool AutoSyncClipboardFiles { get; init; } = true;
     /// 留空表示用默认目录。改目录不需要重开程序，PeerLink 会立刻用新值。
     public string? ReceiveDirectory { get; init; }
     /// 三张键鼠卡片的显示名，可以右键改。卡片代表什么由位置决定，所以改名不会破坏两台机器之间的一致性。
