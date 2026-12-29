@@ -17,7 +17,10 @@ public sealed record PeerSettings
     /// 分开开关：常见需求是只用对面的键盘，鼠标自己那台动。
     public bool ShareKeyboard { get; init; } = true;
     public bool ShareMouse { get; init; } = true;
+    public InputEdge HandoffEdge { get; init; }
 }
+
+public enum InputEdge { Off, Left, Right }
 
 /// 选哪张卡就等于定了本机角色，不需要再单独选一次。
 public enum InputMode

@@ -21,6 +21,12 @@ static async Task RunInputTestsAsync()
 {
     await InputClipboardReliabilityTests.RunAsync();
     await InputTimeoutTests.RunAsync();
+    EdgeHandoffTests.Run();
+    await PeerWriteSchedulerTests.RunAsync();
+    await InputSnapshotTests.RunAsync();
+    await InputShortcutTests.RunAsync();
+    await InputSessionTests.RunAsync();
+    await InputLoopbackTests.RunAsync();
 }
 
 var failures = new List<string>();

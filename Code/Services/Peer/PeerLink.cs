@@ -25,7 +25,7 @@ public sealed class PeerLink : IAsyncDisposable
     private const int MaxPairingAttempts = 3;
     private const int ConnectTimeoutMs = 5000;
     private const int WriteTimeoutMs = 5000;
-    private const int MaxChunkBytes = 256 * 1024;
+    private const int MaxChunkBytes = 64 * 1024;
     private const long MaxTotalFileBytes = 512L * 1024 * 1024;
     private const int MaxFileCount = 200;
     private const int OfferTimeoutSeconds = 90;
@@ -48,7 +48,8 @@ public sealed class PeerLink : IAsyncDisposable
 
     private readonly PeerSettingsService _settingsService;
     private readonly PeerIdentity _identity;
-    private readonly SemaphoreSlim _sendGate = new(1, 1);
+    private readonly PeerWriteScheduler _sendGate = new();
+    internal (PeerWriteWaitStats Priority, PeerWriteWaitStats Normal) WriteWaitStats => _sendGate.GetWaitStats();
     private TcpListener? _listener;
     private CancellationTokenSource? _lifetime;
     private volatile PeerSession? _session;
@@ -77,24 +78,43 @@ public sealed class PeerLink : IAsyncDisposable
     /// 对端要发文件时由界面决定收不收（后台线程调用，实现自己负责切回 UI 线程）。
     public Func<FileOffer, Task<bool>>? OfferHandler { get; set; }
     public event Action<IReadOnlyList<string>>? FilesReceived;
-    /// 发送端进行中的进度，只报"等待对端接收…"和整数百分比（每个 256KB 块都刷一次太吵）。
+    /// 发送端进行中的进度，只报"等待对端接收…"和整数百分比。
     /// 终态不在这里发，由调用方拿到返回值后自己写，失败原因走 LastError。
     public event Action<string>? SendProgress;
     /// 接收端进度，和 SendProgress 对称：等待确认没有文案，一有字节进来就报百分比，收完报总量。
     public event Action<string>? ReceiveProgress;
     public event Action<KeyboardInput>? KeyboardReceived;
     public event Action<MouseInput>? MouseReceived;
+    /// 已确认的请求同时触发带请求号和原有的键鼠事件，注入端只订阅其中一组。
+    public event Action<string, KeyboardInput>? SessionKeyboardReceived;
+    public event Action<string, MouseInput>? SessionMouseReceived;
+    internal event Action<string, InputSnapshot>? InputSnapshotReceived;
+    public event Action<string>? InputSessionStopped;
+    internal event Action<string, InputEdge, ushort>? EdgeRequested;
+    internal event Action<string, ushort>? EdgeReturned;
     /// 对端请求接管输入，带它选的键鼠模式。本机决定放不放行。
     public event Action<int, string?>? InputArmRequested;
     public event Action<int, string?>? InputAcked;
     public event Action<string, string?>? InputRejected;
     public event Action? InputStopped;
     /// 对端换了键鼠卡片。选"共用本端"会把这台切到"共用远端"，反之亦然，两台就不用各点一次。
-    /// 换模式本身不接管输入：真正开始屏蔽本机键盘仍要点"接管"，并且要对面回一个确认。
+    /// 选择控制端后发起接管，收到匹配的确认才开始拦截键鼠。
     public event Action<int>? InputModeChanged;
     /// 只有本机确实被选成被控端才置位，配对成功本身不等于能把输入注到这台机器上。
-    public bool AcceptingInput { get; private set; }
-    public void SetAcceptingInput(bool accepting) => AcceptingInput = accepting;
+    public bool AcceptingInput { get { lock (_sessionLock) return _session?.Input.AcceptingInput == true; } }
+    public bool SupportsInputSessions => _session?.Input.SupportsSessions == true;
+    public void SetAcceptingInput(bool accepting)
+    {
+        lock (_sessionLock) _session?.Input.SetAcceptingInput(accepting);
+    }
+
+    /// 只撤销本地请求。需要通知对端时直接用 SendInputStopAsync(requestId)，它会同步撤销本地授权。
+    public void EndInputSession(string requestId)
+    {
+        if (string.IsNullOrEmpty(requestId)) return;
+        lock (_sessionLock) _session?.Input.End(requestId);
+    }
+
     private string _receiveDirectory = AppPaths.ReceivedFilesDirectory;
     public string ReceiveDirectory => _receiveDirectory;
     public static string ResolveReceiveDirectory(string? directory) => string.IsNullOrWhiteSpace(directory) ? AppPaths.ReceivedFilesDirectory : directory.Trim();
@@ -299,12 +319,13 @@ public sealed class PeerLink : IAsyncDisposable
         // 广播的名字必须来自配置；纯客户端一侧不会走 StartAsync，所以这里补一次读取。
         LocalName = (await _settingsService.LoadAsync(cancellationToken)).LocalName;
         var nonce = RandomNumberGenerator.GetBytes(32);
-        await WriteFrameAsync(ssl, FrameType.Identity, Body(new IdentityPayload(LocalName, Convert.ToBase64String(_identity.CertificateDer), Convert.ToBase64String(nonce), 3, 1)), cancellationToken);
+        await WriteFrameAsync(ssl, FrameType.Identity, Body(new IdentityPayload(LocalName, Convert.ToBase64String(_identity.CertificateDer), Convert.ToBase64String(nonce), 3, 1, InputSession.Protocol)), cancellationToken);
         X509Certificate2? peerCertificate = null;
         var peerName = "对端";
         var peerNonce = string.Empty;
         var outgoingCode = code;
         var fileProtocol = 0;
+        var inputProtocol = 0;
         var verified = false;
         try
         {
@@ -323,6 +344,7 @@ public sealed class PeerLink : IAsyncDisposable
                         if (!MatchesTlsIdentity(ssl, peerCertificate.RawData)) { await RejectAsync(ssl, client, "应用身份与当前 TLS 通道证书不一致，连接已拒绝。"); return null; }
                         peerName = payload.Name;
                         fileProtocol = payload.FileProtocol;
+                        inputProtocol = payload.InputProtocol;
                         peerNonce = payload.Nonce;
                         await WriteFrameAsync(ssl, FrameType.Proof, Body(new ProofPayload(Convert.ToBase64String(_identity.Sign(Convert.FromBase64String(peerNonce))), outgoingCode)), cancellationToken);
                         outgoingCode = null;
@@ -358,8 +380,16 @@ public sealed class PeerLink : IAsyncDisposable
                             }
                             if (!pinned && !codeMatches) { await RejectAsync(ssl, client, "配对码不正确或已过期。"); return null; }
                             // 先 Adopt 再回 Paired：否则对端收到 Paired 时本机状态还没切过来，会短暂出现“已连接但发文本失败”。
-                            Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol), cancellationToken);
-                            await WriteFrameAsync(ssl, FrameType.Paired, EmptyBody, cancellationToken);
+                            // Connected 回调可能同步发起接管。让首个 Arm 排在 Paired 之后，避免被对端握手循环丢弃。
+                            var paired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol, inputProtocol)
+                                { InputWrite = paired.Task }, cancellationToken);
+                            try
+                            {
+                                await WriteFrameAsync(ssl, FrameType.Paired, EmptyBody, cancellationToken);
+                                paired.SetResult(true);
+                            }
+                            finally { paired.TrySetResult(false); }
                             return _session;
                         }
                         await WriteFrameAsync(ssl, FrameType.Paired, EmptyBody, cancellationToken);
@@ -370,7 +400,7 @@ public sealed class PeerLink : IAsyncDisposable
                         if (peerCertificate is null || !verified) throw new InvalidDataException("对端尚未完成身份校验。");
                         var fingerprint = PeerIdentity.FingerprintOf(peerCertificate.RawData);
                         await _settingsService.PinAsync(fingerprint, peerName, cancellationToken);
-                        Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol), cancellationToken);
+                        Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol, inputProtocol), cancellationToken);
                         return _session;
                     }
                     case FrameType.Rejected:
@@ -490,34 +520,92 @@ public sealed class PeerLink : IAsyncDisposable
                             pending.TrySetResult(verdict.Accepted);
                         break;
                     case FrameType.InputArm:
-                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } arm) InputArmRequested?.Invoke(arm.Mode, arm.RequestId);
-                        break;
                     case FrameType.InputAck:
-                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } acked) InputAcked?.Invoke(acked.Mode, acked.RequestId);
-                        break;
                     case FrameType.InputReject:
-                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } rejected) InputRejected?.Invoke(rejected.Reason ?? "对端没有放行输入接管。", rejected.RequestId);
-                        break;
                     case FrameType.InputMode:
-                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } switched) InputModeChanged?.Invoke(switched.Mode);
-                        break;
                     case FrameType.InputStop:
-                        AcceptingInput = false;
-                        InputStopped?.Invoke();
-                        break;
-                    case FrameType.Keyboard when AcceptingInput:
-                        try { KeyboardReceived?.Invoke(InputPayload.ReadKeyboard(frame.Value.Payload)); }
-                        catch (InvalidDataException) { }
-                        break;
-                    case FrameType.Mouse when AcceptingInput:
-                        try { MouseReceived?.Invoke(InputPayload.ReadMouse(frame.Value.Payload)); }
-                        catch (InvalidDataException) { }
+                    case FrameType.Keyboard:
+                    case FrameType.Mouse:
+                    case FrameType.SessionKeyboard:
+                    case FrameType.SessionMouse:
+                    case FrameType.InputSnapshot:
+                        await ReceiveInputAsync(session, frame.Value);
                         break;
                 }
             }
         }
         catch (Exception ex) { if (ReferenceEquals(_session, session)) LastError = ex.Message; }
         finally { RetireIfCurrent(session); }
+    }
+
+    private async Task ReceiveInputAsync(PeerSession session, Frame frame)
+    {
+        // Ack 已到对端但本地写完成回调还没运行时，首个按键也必须等待确认结果。
+        Task<bool> ack;
+        lock (_sessionLock) ack = session.InputAckWrite;
+        await ack.ConfigureAwait(false);
+        lock (_sessionLock)
+        {
+            if (!ReferenceEquals(_session, session) || session.CancellationToken.IsCancellationRequested) return;
+            var input = session.Input;
+            switch (frame.Type)
+            {
+                case FrameType.InputArm:
+                    if (Read<InputSignalPayload>(frame.Payload) is not { } arm) break;
+                    if (arm.Edge == InputEdge.Off)
+                    {
+                        if (input.Arm(arm.Mode, arm.RequestId, outgoing: false))
+                            InputArmRequested?.Invoke(arm.Mode, arm.RequestId);
+                    }
+                    else if (input.SupportsSessions && arm.Mode == (int)InputMode.LocalControlsPeer
+                        && arm.Edge is InputEdge.Left or InputEdge.Right && arm.Position is { } position
+                        && Guid.TryParseExact(arm.RequestId, "N", out var token) && token != Guid.Empty
+                        && input.Arm(arm.Mode, arm.RequestId, outgoing: false))
+                        EdgeRequested?.Invoke(arm.RequestId!, arm.Edge, position);
+                    break;
+                case FrameType.InputAck:
+                    if (Read<InputSignalPayload>(frame.Payload) is { } acked && input.Confirm(acked.Mode, acked.RequestId, outgoing: true))
+                        InputAcked?.Invoke(acked.Mode, acked.RequestId);
+                    break;
+                case FrameType.InputReject:
+                    if (Read<InputSignalPayload>(frame.Payload) is { } rejected && input.Reject(rejected.RequestId, outgoing: true))
+                        InputRejected?.Invoke(rejected.Reason ?? "对端没有放行输入接管。", rejected.RequestId);
+                    break;
+                case FrameType.InputMode:
+                    if (Read<InputSignalPayload>(frame.Payload) is { } switched) InputModeChanged?.Invoke(switched.Mode);
+                    break;
+                default:
+                    if (input.Receive(frame) is { } received) DispatchInput(received);
+                    break;
+            }
+        }
+    }
+
+    private void DispatchInput(ReceivedInput input)
+    {
+        if (input.Keyboard is { } key)
+        {
+            if (input.RequestId is { } id) SessionKeyboardReceived?.Invoke(id, key);
+            KeyboardReceived?.Invoke(key);
+        }
+        else if (input.Mouse is { } mouse)
+        {
+            if (input.RequestId is { } id) SessionMouseReceived?.Invoke(id, mouse);
+            MouseReceived?.Invoke(mouse);
+        }
+        else if (input.Snapshot is { } snapshot)
+        {
+            InputSnapshotReceived?.Invoke(input.RequestId!, snapshot);
+        }
+        else
+        {
+            if (input.RequestId is { } id)
+            {
+                if (input.ReturnPosition is { } y) EdgeReturned?.Invoke(id, y);
+                else InputSessionStopped?.Invoke(id);
+            }
+            InputStopped?.Invoke();
+        }
     }
 
     private async Task HeartbeatLoopAsync(PeerSession session)
@@ -547,32 +635,95 @@ public sealed class PeerLink : IAsyncDisposable
             foreach (var pending in _awaitingDecision.Values) pending.TrySetResult(false);
             foreach (var pending in _awaitingCommit.Values) pending.TrySetResult(false);
             foreach (var pending in _awaitingChunk.Values) pending.TrySetCanceled(session.CancellationToken);
-            if (AcceptingInput) { AcceptingInput = false; InputStopped?.Invoke(); }
+            if (session.Input.ActiveId is { } id) InputSessionStopped?.Invoke(id);
+            if (session.Input.AcceptingInput) InputStopped?.Invoke();
             RemoteName = null; RemoteFingerprint = null;
             SetState(PeerLinkState.Disconnected);
         }
     }
 
-    public Task<bool> SendKeyboardAsync(KeyboardInput input) => SendInputFrameAsync(FrameType.Keyboard, InputPayload.Write(input));
-    public Task<bool> SendMouseAsync(MouseInput input) => SendInputFrameAsync(FrameType.Mouse, InputPayload.Write(input));
-    public Task<bool> SendInputArmAsync(int mode, string? requestId = null) => SendAsync(FrameType.InputArm, Body(new InputSignalPayload(mode, null, requestId)));
-    public Task<bool> SendInputAckAsync(int mode, string? requestId = null) => SendAsync(FrameType.InputAck, Body(new InputSignalPayload(mode, null, requestId)));
-    public Task<bool> SendInputRejectAsync(string reason, string? requestId = null) => SendAsync(FrameType.InputReject, Body(new InputSignalPayload(0, reason, requestId)));
-    public Task<bool> SendInputModeAsync(int mode) => SendAsync(FrameType.InputMode, Body(new InputSignalPayload(mode, null)));
-    public Task<bool> SendInputStopAsync() => SendAsync(FrameType.InputStop, EmptyBody);
+    public Task<bool> SendKeyboardAsync(KeyboardInput input) =>
+        SendInput(session => session.Data(null, FrameType.Keyboard, InputPayload.Write(input)));
+    public Task<bool> SendMouseAsync(MouseInput input) =>
+        SendInput(session => session.Data(null, FrameType.Mouse, InputPayload.Write(input)));
+    public Task<bool> SendKeyboardAsync(string requestId, KeyboardInput input) =>
+        SendInput(session => requestId is null ? null : session.Data(requestId, FrameType.Keyboard, InputPayload.Write(input)));
+    public Task<bool> SendMouseAsync(string requestId, MouseInput input) =>
+        SendInput(session => requestId is null ? null : session.Data(requestId, FrameType.Mouse, InputPayload.Write(input)));
+    internal Task<bool> SendInputSnapshotAsync(string requestId, InputSnapshot snapshot) =>
+        SendInput(session => requestId is null ? null : session.Data(requestId, FrameType.InputSnapshot, InputPayload.Write(snapshot)));
+    public Task<bool> SendInputStopAsync() => SendInput(session => session.Stop(null));
+    public Task<bool> SendInputStopAsync(string requestId) => SendInputStopAsync(requestId, null);
+    internal Task<bool> SendInputStopAsync(string requestId, ushort? returnPosition) =>
+        SendInput(session => requestId is null ? null : session.Stop(requestId, returnPosition));
+    public Task<bool> SendInputModeAsync(int mode) =>
+        SendInput(_ => new Frame(FrameType.InputMode, Body(new InputSignalPayload(mode, null))));
 
-    private Task<bool> SendInputFrameAsync(FrameType type, byte[] body) => SendAsync(type, body);
+    public Task<bool> SendInputArmAsync(int mode, string? requestId = null) =>
+        SendInput(session => session.Arm(mode, requestId, outgoing: true)
+            ? new Frame(FrameType.InputArm, Body(new InputSignalPayload(mode, null, requestId))) : null);
 
-    private Task<bool> SendAsync(FrameType type, byte[] body)
+    internal Task<bool> SendEdgeRequestAsync(string requestId, InputEdge edge, ushort position)
     {
-        var session = _session;
-        if (session is null) return Task.FromResult(false);
-        return SendAsync(session);
+        const int mode = (int)InputMode.LocalControlsPeer;
+        return SendInput(session => session.SupportsSessions && edge is InputEdge.Left or InputEdge.Right
+            && session.Arm(mode, requestId, outgoing: true)
+            ? new Frame(FrameType.InputArm, Body(new InputSignalPayload(mode, null, requestId, edge, position))) : null);
+    }
 
-        async Task<bool> SendAsync(PeerSession target)
+    public Task<bool> SendInputRejectAsync(string reason, string? requestId = null) =>
+        SendInput(session => session.Reject(requestId, outgoing: false)
+            ? new Frame(FrameType.InputReject, Body(new InputSignalPayload(0, reason, requestId))) : null);
+
+    public Task<bool> SendInputAckAsync(int mode, string? requestId = null)
+    {
+        lock (_sessionLock)
         {
-            try { await WriteFrameAsync(target.Stream, type, body, target.CancellationToken); return true; }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException) { return false; }
+            if (_session is not { } session || !session.Input.CanConfirm(mode, requestId, outgoing: false)
+                || !session.InputAckWrite.IsCompleted) return Task.FromResult(false);
+            var frame = new Frame(FrameType.InputAck, Body(new InputSignalPayload(mode, null, requestId)));
+            var write = QueueInputWrite(session, frame);
+            return session.InputAckWrite = ConfirmAsync();
+
+            async Task<bool> ConfirmAsync()
+            {
+                if (!await write.ConfigureAwait(false)) return false;
+                lock (_sessionLock)
+                    return ReferenceEquals(session, _session) && session.Input.Confirm(mode, requestId, outgoing: false);
+            }
+        }
+    }
+
+    private Task<bool> SendInput(Func<InputSession, Frame?> prepare)
+    {
+        lock (_sessionLock)
+        {
+            if (_session is not { } session || session.CancellationToken.IsCancellationRequested ||
+                prepare(session.Input) is not { } frame) return Task.FromResult(false);
+            return QueueInputWrite(session, frame);
+        }
+    }
+
+    // 分配序号和挂接前一笔写操作在同一临界区。即使底层调度器有不同优先级，
+    // 键鼠、快照、交回也只会按本连接上的顺序逐一提交。
+    private Task<bool> QueueInputWrite(PeerSession session, Frame frame)
+    {
+        var previous = session.InputWrite;
+        return session.InputWrite = WriteAsync();
+
+        async Task<bool> WriteAsync()
+        {
+            if (!await previous.ConfigureAwait(false) || session.CancellationToken.IsCancellationRequested) return false;
+            try
+            {
+                await WriteFrameAsync(session.Stream, frame.Type, frame.Payload, session.CancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+            {
+                RetireIfCurrent(session);
+                return false;
+            }
         }
     }
 
@@ -724,7 +875,6 @@ public sealed class PeerLink : IAsyncDisposable
             try { await WriteFrameAsync(session.Stream, FrameType.Rejected, Body(new RejectPayload("本机主动断开。")), CancellationToken.None); } catch { }
             RetireIfCurrent(session);
         }
-        if (AcceptingInput) { AcceptingInput = false; InputStopped?.Invoke(); }
         RemoteName = null;
         RemoteFingerprint = null;
         SetState(PeerLinkState.Unpaired);
@@ -741,9 +891,10 @@ public sealed class PeerLink : IAsyncDisposable
         var entered = false;
         try
         {
-            await _sendGate.WaitAsync(timeout.Token);
+            await _sendGate.WaitAsync(type, timeout.Token).ConfigureAwait(false);
             entered = true;
-            await FrameCodec.WriteAsync(stream, type, body, timeout.Token);
+            timeout.Token.ThrowIfCancellationRequested();
+            await FrameCodec.WriteAsync(stream, type, body, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
@@ -776,11 +927,12 @@ public sealed class PeerLink : IAsyncDisposable
         await Task.CompletedTask;
     }
 
-    private sealed record IdentityPayload(string Name, string Certificate, string Nonce, int FileProtocol = 0, int SecurityProtocol = 0);
+    private sealed record IdentityPayload(string Name, string Certificate, string Nonce, int FileProtocol = 0, int SecurityProtocol = 0, int InputProtocol = 0);
     private sealed record ProofPayload(string Signature, string? Code);
     private sealed record RejectPayload(string Reason);
     private sealed record TextPayload(string Text);
-    private sealed record InputSignalPayload(int Mode, string? Reason, string? RequestId = null);
+    private sealed record InputSignalPayload(int Mode, string? Reason, string? RequestId = null,
+        InputEdge Edge = InputEdge.Off, ushort? Position = null);
     private sealed record FileChunkAckPayload(string TransferId, long ReceivedBytes);
 
     private sealed class PeerSession
@@ -788,17 +940,21 @@ public sealed class PeerLink : IAsyncDisposable
         private readonly CancellationTokenSource _lifetime = new();
         private int _closed;
 
-        public PeerSession(TcpClient client, SslStream stream, string peerName, string peerFingerprint, int fileProtocol)
+        public PeerSession(TcpClient client, SslStream stream, string peerName, string peerFingerprint, int fileProtocol, int inputProtocol)
         {
             Client = client;
             Stream = stream;
             FileProtocol = fileProtocol;
+            Input = new InputSession(inputProtocol);
             PeerName = peerName;
             PeerFingerprint = peerFingerprint;
             LastSeenAt = DateTimeOffset.UtcNow;
         }
 
         public int FileProtocol { get; }
+        public InputSession Input { get; }
+        public Task<bool> InputWrite = Task.FromResult(true);
+        public Task<bool> InputAckWrite = Task.FromResult(true);
         public readonly object ReceiveLock = new();
         public int OfferPending;
         public IncomingFileTransfer? Incoming;

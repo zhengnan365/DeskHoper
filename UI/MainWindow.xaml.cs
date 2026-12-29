@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private bool _closeHidesToTray = true;
     private readonly DispatcherTimer _pairingTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _inputStatsTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _edgeTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(40) };
     private readonly DispatcherTimer _transferTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _inputProbeTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
     private HwndSource? _displayEventSource;
@@ -91,9 +92,8 @@ public partial class MainWindow : Window
         var source = (HwndSource)PresentationSource.FromVisual(this)!;
         _displayEventSource = source;
         source.AddHook(DisplayEventHook);
-        _hotkeys = new HotkeyService(source);
-        RegisterSwitchHotkey(0x31, "Ctrl+Alt+1", () => _viewModel.DesktopSwitchCommand.Execute(null));
-        RegisterSwitchHotkey(0x32, "Ctrl+Alt+2", () => _viewModel.LaptopSwitchCommand.Execute(null));
+        _hotkeys = new HotkeyService(source, _viewModel.Shortcuts, _viewModel.HandleShortcut);
+        RegisterShortcuts();
         _clipboard = new ClipboardService(source);
         _clipboard.LocalTextChanged += text => _ = _viewModel.SendClipboardTextAsync(text);
         _clipboard.TextRejected += message => _viewModel.ReportStatus(message);
@@ -111,16 +111,29 @@ public partial class MainWindow : Window
         // 只有停在这一页时才刷数字，离开就别白烧定时器。
         _inputStatsTick.Tick += (_, _) => { if (_viewModel.ActiveSection == AppSection.KeyboardMouse) _viewModel.RefreshInputStats(); };
         _inputStatsTick.Start();
+        _edgeTick.Tick += (_, _) => _viewModel.PollInputEdge();
         // 每秒只检查是否到期；插线后的有限次数扫描及未知输入每十秒补读由 VM 调度。
         _inputProbeTick.Tick += (_, _) => { _ = _viewModel.AutoRefreshUnknownInputsAsync(); _viewModel.RefreshKeepDisplayAwake(); };
         _inputProbeTick.Start();
         _viewModel.ScheduleDisplayRefresh("startup");
     }
 
-    private void RegisterSwitchHotkey(uint key, string label, Action action)
+    private void RegisterShortcuts()
     {
-        if (_hotkeys!.Register(HotkeyService.ModifierKeys.Control | HotkeyService.ModifierKeys.Alt, key, action, out _)) return;
-        var message = $"快捷键 {label} 不可用，可能被其他程序占用。仍可使用界面或托盘切换。";
+        var failures = new List<string>();
+        void Register(InputShortcut key, string label)
+        {
+            if (!_hotkeys!.RegisterShortcut(key)) failures.Add(label);
+        }
+        Register(InputShortcut.Desktop, "Ctrl+Alt+1");
+        Register(InputShortcut.Laptop, "Ctrl+Alt+2");
+        Register(InputShortcut.Release, "Ctrl+Alt+Q");
+        Register(InputShortcut.Toggle, "Ctrl+Alt+Shift+Space");
+        Register(InputShortcut.ForceLocal, "Ctrl+Alt+Shift+Esc");
+        if (failures.Count == 0) return;
+        var message = $"全局快捷键 {string.Join("、", failures)} 不可用，请用界面切换。";
+        ShortcutWarning.Text = message;
+        ShortcutWarning.Visibility = Visibility.Visible;
         _viewModel.ReportStatus(message);
         _ = AppLogger.InfoAsync(message);
     }
@@ -151,6 +164,7 @@ public partial class MainWindow : Window
         // 只接收通知，不拦截系统消息，也不在消息回调里调用 DDC。
         if (msg == 0x007E) _viewModel.ScheduleDisplayRefresh("WM_DISPLAYCHANGE");
         else if (msg == 0x0219 && wParam == 0x0007) _viewModel.ScheduleDisplayRefresh("DBT_DEVNODES_CHANGED");
+        else if (msg == 0x0218 && wParam == 0x0004) _viewModel.SuspendInput();
         else if (msg == 0x0218 && (wParam == 0x0007 || wParam == 0x0012)) _viewModel.ScheduleDisplayRefresh("resume");
         return 0;
     }
@@ -258,6 +272,7 @@ public partial class MainWindow : Window
         _inputProbeTick.Stop();
         _pairingTick.Stop();
         _inputStatsTick.Stop();
+        _edgeTick.Stop();
         _transferTick.Stop();
         _displayEventSource?.RemoveHook(DisplayEventHook);
         _displayEventSource = null;
@@ -276,6 +291,8 @@ public partial class MainWindow : Window
     private async void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (!Dispatcher.CheckAccess()) { await Dispatcher.InvokeAsync(() => ViewModel_PropertyChanged(sender, e)); return; }
+        if (e.PropertyName is nameof(MainViewModel.HandoffEdgeIndex) or nameof(MainViewModel.IsPeerConnected) or nameof(MainViewModel.ShareMouse))
+            _edgeTick.IsEnabled = !_exitRequested && _viewModel.IsPeerConnected && _viewModel.ShareMouse && _viewModel.HandoffEdgeIndex > 0;
         // DDC 从不可读恢复可读时，同一张卡片会被复用，需重新应用列表过滤。
         if (e.PropertyName == nameof(MainViewModel.IsRefreshing) && !_viewModel.IsRefreshing) ConfigureMonitorView();
         if (e.PropertyName == nameof(MainViewModel.IsPairingCodeShown))
@@ -319,6 +336,11 @@ public partial class MainWindow : Window
         else if (e.Key == Key.Escape) { _viewModel.CancelRenameLocalNameCommand.Execute(null); e.Handled = true; }
     }
     private void LocalNameEditor_LostFocus(object sender, RoutedEventArgs e) { if (Mouse.LeftButton != MouseButtonState.Pressed) _viewModel.CommitRenameLocalNameCommand.Execute(null); }
+    private void InputMode_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is RadioButton { DataContext: InputModeViewModel { IsEditingName: false } mode })
+            _viewModel.SelectInputMode(mode);
+    }
     private void InputModeName_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ClickCount == 2 && sender is FrameworkElement element && element.DataContext is InputModeViewModel mode) { mode.BeginRenameCommand.Execute(null); e.Handled = true; }

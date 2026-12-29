@@ -9,7 +9,7 @@ namespace MonitorSwitch.ViewModels;
 
 public enum AppSection { ScreenSwitch, Sharing, KeyboardMouse }
 
-public sealed class MainViewModel : ObservableObject, IAsyncDisposable
+public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly DdcCiService _ddcCiService = new();
     private readonly ProfileService _profileService = new();
@@ -168,7 +168,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             if (!_inputRequests.TryAccept(requestId, out _)) return;
             StopForwarding(); InputErrorText = reason;
         });
-        _peerLink.InputStopped += () => DispatchPeerInputAction(() => { StopForwarding(); InputReceiver.ReleaseAll(); IsReceivingInput = false; });
+        _peerLink.InputSessionStopped += id => DispatchPeerInputAction(() => HandlePeerStop(id));
+        _peerLink.EdgeRequested += (id, edge, position) =>
+            DispatchPeerInputAction(() => ObserveInputAsync(() => ReceiveEdgeAsync(id, edge, position)));
+        _peerLink.EdgeReturned += (id, position) => DispatchPeerInputAction(() => HandlePeerStop(id, position));
         _peerLink.InputModeChanged += mode => DispatchPeerInputAction(() => OnPeerInputModeChanged(mode));
         // 进行中的进度不能带超时，不然传到一半文案就没了；每来一条新的先把到期时间清掉。
         _peerLink.SendProgress += text => { _transferStatusUntil = default; SendProgressText = text; };
@@ -179,8 +182,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _transferStatusUntil = DateTime.Now + TransferStatusHold;
             RemoteClipboardFilesHandler?.Invoke(paths);
         };
-        _peerLink.KeyboardReceived += key => RecordInjected(InputReceiver.Apply(key));
-        _peerLink.MouseReceived += mouse => RecordInjected(InputReceiver.Apply(mouse));
+        _peerLink.SessionKeyboardReceived += (id, key) =>
+        {
+            if (_inputId == id) RecordInjected(InputReceiver.Apply(key));
+        };
+        _peerLink.SessionMouseReceived += (id, mouse) =>
+        {
+            if (_inputId == id) RecordInjected(InputReceiver.Apply(mouse));
+        };
+        _peerLink.InputSnapshotReceived += (id, snapshot) =>
+        {
+            if (_inputId != id || _receiveLease?.Renew() != true) return;
+            if (!InputReceiver.Reconcile(snapshot)) Interlocked.Increment(ref _injectFailures);
+        };
         return _peerLink;
     }
 
@@ -214,14 +228,20 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (_peerLink?.IsConnected != true)
         {
             // Invalidate clipboard callbacks immediately, before anything is queued on the UI dispatcher.
-            Interlocked.Increment(ref _inputConnectionVersion);
-            PeerDisconnected?.Invoke();
+            var disconnected = Interlocked.Increment(ref _inputConnectionVersion);
             _inputRequests.Invalidate();
-            DispatchInputAction(() => { StopForwarding(); InputReceiver.ReleaseAll(); IsReceivingInput = false; });
+            _forwarder?.Dispose();
+            PeerDisconnected?.Invoke();
+            DispatchInputAction(() =>
+            {
+                if (disconnected != Volatile.Read(ref _inputConnectionVersion)) return;
+                StopForwarding();
+                StopReceiving();
+            });
             return;
         }
         // 链路刚建立就补一次：模式是"共用本端"的话不用人再去点一下。
-        DispatchInputAction(() => ObserveInputAsync(RequestInputArmAsync));
+        DispatchPeerInputAction(() => ObserveInputAsync(RequestInputArmAsync));
         PeerConnected?.Invoke();
     }
 
@@ -429,6 +449,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (string.IsNullOrEmpty(_peerHost)) PeerHost = settings.LastPeerHost ?? string.Empty;
         _shareKeyboard = settings.ShareKeyboard;
         _shareMouse = settings.ShareMouse;
+        _handoffEdge = Enum.IsDefined(settings.HandoffEdge) ? settings.HandoffEdge : InputEdge.Off;
+        OnPropertyChanged(nameof(HandoffEdgeIndex));
         OnPropertyChanged(nameof(ShareKeyboard));
         OnPropertyChanged(nameof(ShareMouse));
         LoadInputModes(settings);
@@ -473,8 +495,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     private readonly ObservableCollection<InputModeViewModel> _inputModes = [];
-    private InputForwarder? _forwarder;
+    internal InputShortcutState Shortcuts { get; } = new();
+    private long _armingSelection = -1;
+    private volatile InputForwarder? _forwarder;
     private readonly InputControlRequests _inputRequests = new();
+    private volatile InputReceiveLease? _receiveLease;
+    private volatile string? _inputId;
     private readonly SemaphoreSlim _inputReleaseGate = new(1, 1);
     private long _inputSelectionVersion;
     private long _inputConnectionVersion;
@@ -497,11 +523,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         InputStatusText = (_isForwarding, _isReceivingInput) switch
         {
-            (true, _) => "已接管：这台的键盘鼠标正转给对端，按 Ctrl + Alt + Q 交回。",
+            (true, _) when _edgeSession => "正在控制对端，沿原边缘移回或按 Ctrl+Alt+Q 交回。",
+            (true, _) => "正控制对端，按 Ctrl+Alt+Shift+Space 交回。",
             (false, true) => "已交出：对端正在用它的键盘鼠标操作这台。",
+            _ when _inputRequests.HasPending => "等待对端确认接管…",
             _ => _activeInputMode?.Mode switch
             {
-                InputMode.LocalControlsPeer => "共用本端键鼠：链路一连上就自动接管。",
+                InputMode.LocalControlsPeer when IsPeerConnected => "共用本端键鼠，点选同一卡片可重新接管。",
+                InputMode.LocalControlsPeer => "共用本端键鼠，连接后自动接管。",
                 InputMode.PeerControlsLocal => "共用远端键鼠：等对面开始。",
                 _ => "各用各的键鼠。"
             }
@@ -513,8 +542,41 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         ReleaseInputCommand = new AsyncRelayCommand(ReleaseInputAsync);
     }
 
-    /// 卡片本身就是单选按钮，选中状态由界面写进来。
-    private void OnInputModeSelected(InputModeViewModel mode) => ObserveInputAsync(() => ApplyInputModeAsync(mode.Index, announce: true));
+    private bool TakingControl => _isForwarding || _forwarder is not null || _inputRequests.HasPending
+        || _armingSelection == Volatile.Read(ref _inputSelectionVersion);
+
+    internal void HandleShortcut(InputShortcut shortcut)
+    {
+        if (_lifetimeCancellation.IsCancellationRequested) return;
+        switch (shortcut)
+        {
+            case InputShortcut.Desktop: DesktopSwitchCommand.Execute(null); break;
+            case InputShortcut.Laptop: LaptopSwitchCommand.Execute(null); break;
+            case InputShortcut.Toggle when !TakingControl && !IsReceivingInput:
+                if (!IsPeerConnected)
+                {
+                    InputStatusText = "请先连接对端，再切换键鼠。";
+                    ReportStatus(InputStatusText);
+                    return;
+                }
+                ObserveInputAsync(() => ApplyInputModeAsync((int)InputMode.LocalControlsPeer, announce: true));
+                break;
+            case InputShortcut.Toggle:
+            case InputShortcut.Release:
+            case InputShortcut.ForceLocal:
+                ObserveInputAsync(ReleaseInputAsync);
+                break;
+        }
+    }
+
+    internal void SelectInputMode(InputModeViewModel mode) =>
+        ObserveInputAsync(() => ApplyInputModeAsync(mode.Index, announce: true));
+
+    private void OnInputModeSelected(InputModeViewModel mode)
+    {
+        // Updating the radio buttons during load or mirroring is not a user click.
+        if (!ReferenceEquals(mode, _activeInputMode)) SelectInputMode(mode);
+    }
 
     private static void DispatchInputAction(Action action)
     {
@@ -528,7 +590,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var connection = Volatile.Read(ref _inputConnectionVersion);
         DispatchInputAction(() =>
         {
-            if (connection == Volatile.Read(ref _inputConnectionVersion) && _peerLink?.IsConnected == true) action();
+            if (connection == Volatile.Read(ref _inputConnectionVersion) && _peerLink?.IsConnected == true
+                && !_lifetimeCancellation.IsCancellationRequested) action();
         });
     }
 
@@ -541,10 +604,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task ApplyInputModeAsync(int index, bool announce)
     {
-        if (_activeInputMode?.Index == index) return;
         var target = _inputModes.FirstOrDefault(candidate => candidate.Index == index);
         if (target is null) return;
+        if (ReferenceEquals(target, _activeInputMode) && !_edgeSession
+            && (target.Mode == InputMode.Off || TakingControl || IsReceivingInput)) return;
         var selection = Interlocked.Increment(ref _inputSelectionVersion);
+        if (target.Mode == InputMode.LocalControlsPeer) _armingSelection = selection;
+        InputErrorText = null;
         // Release starts synchronously; selection is updated immediately so the last click wins.
         // The sender releases before announcing its mode; echoing another stop could cancel its new arm request.
         var release = ReleaseInputCoreAsync(false, notifyPeer: announce);
@@ -553,16 +619,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _activeInputMode = target;
         foreach (var candidate in _inputModes) candidate.IsSelected = ReferenceEquals(candidate, target);
         RefreshInputStatus();
-        await release;
-        if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
-        await SaveInputModesAsync();
-        if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
-        if (_peerLink is { IsConnected: true } link)
+        try
         {
-            if (announce) await link.SendInputModeAsync(index);
+            // Persist Off even if the peer disconnects before the stop notification completes.
+            await Task.WhenAll(release, SaveInputModesAsync());
             if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
-            if (index == (int)InputMode.LocalControlsPeer) await RequestInputArmAsync();
+            if (_peerLink is { IsConnected: true } link)
+            {
+                if (announce) await link.SendInputModeAsync(index);
+                if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
+                if (target.Mode == InputMode.LocalControlsPeer) await RequestInputArmAsync();
+            }
         }
+        finally { if (_armingSelection == selection) _armingSelection = -1; }
     }
 
     /// 选完卡片就自动开始转发，不用再点一次：两台机器都是同一个人，中间那步确认只会变成麻烦。
@@ -571,13 +640,26 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var link = _peerLink;
         if (link is null || !link.IsConnected) return;
+        RefreshInputStatus();
         if (_activeInputMode?.Mode != InputMode.LocalControlsPeer || _isForwarding || _forwarder is not null || _inputRequests.HasPending || _lifetimeCancellation.IsCancellationRequested) return;
         InputErrorText = null;
+        await BeginInputRequestAsync(link);
+    }
+
+    private async Task BeginInputRequestAsync(PeerLink link, ushort? edgePosition = null)
+    {
         var request = _inputRequests.Begin();
+        _inputId = request.Id;
+        _edgeSession = edgePosition.HasValue;
+        RefreshInputStatus();
         ObserveInputAsync(() => WatchInputRequestAsync(request.Generation));
-        if (!await link.SendInputArmAsync((int)InputMode.LocalControlsPeer, request.Id) && _inputRequests.IsCurrent(request.Generation))
+        var sent = edgePosition.HasValue
+            ? await link.SendEdgeRequestAsync(request.Id, _handoffEdge, edgePosition.Value)
+            : await link.SendInputArmAsync((int)InputMode.LocalControlsPeer, request.Id);
+        if (!sent && _inputRequests.IsCurrent(request.Generation))
         {
-            _inputRequests.Invalidate();
+            link.EndInputSession(request.Id);
+            StopForwarding();
             InputErrorText = "接管请求发不出去，链路可能已经断了。";
         }
     }
@@ -601,22 +683,44 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private async Task HandleInputArmAsync(int requested, string? requestId)
     {
         var connection = Volatile.Read(ref _inputConnectionVersion);
+        var selection = Volatile.Read(ref _inputSelectionVersion);
         await _inputModeRelease;
         var link = _peerLink;
         if (connection != Volatile.Read(ref _inputConnectionVersion) || link is null || !link.IsConnected || _lifetimeCancellation.IsCancellationRequested) return;
-        if (string.IsNullOrEmpty(requestId) || requested != (int)InputMode.LocalControlsPeer || _activeInputMode?.Mode != InputMode.PeerControlsLocal)
+        if (selection != Volatile.Read(ref _inputSelectionVersion) || !Guid.TryParseExact(requestId, "N", out var token) || token == Guid.Empty
+            || requested != (int)InputMode.LocalControlsPeer || _activeInputMode?.Mode != InputMode.PeerControlsLocal)
         {
             InputErrorText = "这台没选「共用远端键鼠」，不能接收对端的键盘鼠标。";
             await link.SendInputRejectAsync(InputErrorText, requestId);
             return;
         }
-        link.SetAcceptingInput(true);
-        IsReceivingInput = true;
-        if (!await link.SendInputAckAsync(requested, requestId))
+        await AcceptInputAsync(link, requestId, edge: false);
+    }
+
+    private async Task AcceptInputAsync(PeerLink link, string requestId, bool edge)
+    {
+        if (_inputId is { } oldId && IsReceivingInput)
         {
-            link.SetAcceptingInput(false);
-            InputReceiver.ReleaseAll();
-            IsReceivingInput = false;
+            link.EndInputSession(oldId);
+            StopReceiving();
+        }
+        ResetInputStats();
+        _inputId = requestId;
+        _edgeSession = edge;
+        if (link.SupportsInputSessions)
+        {
+            var lease = new InputReceiveLease();
+            _receiveLease = lease;
+            ObserveInputAsync(() => WatchSnapshotsAsync(lease));
+        }
+        IsReceivingInput = true;
+        if (!await link.SendInputAckAsync((int)InputMode.LocalControlsPeer, requestId))
+        {
+            if (_inputId == requestId)
+            {
+                link.EndInputSession(requestId);
+                StopReceiving();
+            }
             return;
         }
         await AppLogger.InfoAsync("Accepting injected input from the peer");
@@ -624,21 +728,38 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task StartForwardingAsync(int mode, string? requestId)
     {
-        if (mode != (int)InputMode.LocalControlsPeer || !_inputRequests.TryAccept(requestId, out var generation)) return;
-        if (_forwarder is not null || _activeInputMode?.Mode != InputMode.LocalControlsPeer || _lifetimeCancellation.IsCancellationRequested) return;
+        if (requestId is null || _inputId != requestId || mode != (int)InputMode.LocalControlsPeer
+            || !_inputRequests.TryAccept(requestId, out var generation)) return;
+        if (_forwarder is not null || !CanStartForwarding || _lifetimeCancellation.IsCancellationRequested) return;
         var link = _peerLink;
         if (link is null || !link.IsConnected) return;
+        if (_edgeSession && EdgeHandoffService.IsBusy())
+        {
+            await ReleaseInputCoreAsync(true);
+            return;
+        }
         ResetInputStats();
         var forwarder = new InputForwarder(
-            async key => { if (!await link.SendKeyboardAsync(key)) throw new IOException("键盘输入发送失败。"); Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; },
-            async mouse => { if (!await link.SendMouseAsync(mouse)) throw new IOException("鼠标输入发送失败。"); Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; },
-            () => DispatchInputAction(() => ObserveInputAsync(ReleaseInputAsync)),
+            async key => { if (!await link.SendKeyboardAsync(requestId, key)) throw new IOException("键盘输入发送失败。"); Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; },
+            async mouse => { if (!await link.SendMouseAsync(requestId, mouse)) throw new IOException("鼠标输入发送失败。"); Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; },
+            () => DispatchInputAction(() =>
+            {
+                if (_inputId == requestId) ObserveInputAsync(ReleaseInputAsync);
+            }),
             () => _shareKeyboard,
-            () => _shareMouse);
+            () => _shareMouse)
+        {
+            Shortcuts = Shortcuts,
+            SwitchProfile = shortcut => DispatchInputAction(() => HandleShortcut(shortcut)),
+            SendSnapshotAsync = link.SupportsInputSessions ? async snapshot =>
+            {
+                if (!await link.SendInputSnapshotAsync(requestId, snapshot)) throw new IOException("键鼠状态发送失败。");
+            } : null
+        };
         _forwarder = forwarder;
         var result = await forwarder.StartAsync();
         if (!_inputRequests.IsCurrent(generation) || !ReferenceEquals(_forwarder, forwarder) || !ReferenceEquals(_peerLink, link)
-            || !link.IsConnected || _activeInputMode?.Mode != InputMode.LocalControlsPeer || _lifetimeCancellation.IsCancellationRequested)
+            || !link.IsConnected || !CanStartForwarding || _lifetimeCancellation.IsCancellationRequested)
         {
             forwarder.Dispose();
             return;
@@ -659,31 +780,58 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private void StopReceiving()
+    {
+        _peerLink?.SetAcceptingInput(false);
+        if (IsReceivingInput) ClearInputSession();
+        _receiveLease?.End();
+        _receiveLease = null;
+        InputReceiver.ReleaseAll();
+        IsReceivingInput = false;
+    }
+
+    private async Task WatchSnapshotsAsync(InputReceiveLease lease)
+    {
+        if (!await lease.WaitForExpiryAsync(_lifetimeCancellation.Token) || !ReferenceEquals(lease, _receiveLease)) return;
+        InputErrorText = "对端键鼠状态更新超时，已停止接收并释放按键。";
+        await ReleaseInputCoreAsync(true);
+    }
+
     private void StopForwarding()
     {
+        ClearInputSession();
         _inputRequests.Invalidate();
         Interlocked.Increment(ref _inputSelectionVersion);
         var forwarder = _forwarder;
-        if (forwarder is null) return;
         _forwarder = null;
-        forwarder.Dispose();
+        forwarder?.Dispose();
         IsForwarding = false;
+        RefreshInputStatus();
     }
 
-    private Task ReleaseInputAsync() => ReleaseInputCoreAsync(true);
+    // Manual release clears the saved role so a reconnect cannot arm the keyboard again.
+    private Task ReleaseInputAsync() => _activeInputMode is null or { Mode: InputMode.Off }
+        ? ReleaseInputCoreAsync(true)
+        : ApplyInputModeAsync((int)InputMode.Off, announce: true);
 
-    private async Task ReleaseInputCoreAsync(bool invalidateSelection, bool notifyPeer = true)
+    internal void SuspendInput()
+    {
+        if (TakingControl || IsReceivingInput)
+            ObserveInputAsync(ReleaseInputAsync);
+    }
+
+    private async Task ReleaseInputCoreAsync(bool invalidateSelection, bool notifyPeer = true, ushort? returnPosition = null)
     {
         if (invalidateSelection) Interlocked.Increment(ref _inputSelectionVersion);
-        var generation = _inputRequests.Invalidate();
+        var sessionId = _inputId;
+        ClearInputSession();
+        _inputRequests.Invalidate();
         var forwarder = _forwarder;
         _forwarder = null;
         forwarder?.Dispose();
         IsForwarding = false;
         var link = _peerLink;
-        link?.SetAcceptingInput(false);
-        InputReceiver.ReleaseAll();
-        IsReceivingInput = false;
+        StopReceiving();
         RefreshInputStatus();
         await _inputReleaseGate.WaitAsync();
         try
@@ -693,11 +841,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 try { await forwarder.StopAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
                 catch (TimeoutException) { await AppLogger.InfoAsync("Input hooks released; pending network releases will finish in background"); }
             }
-            if (notifyPeer && link is not null && ReferenceEquals(link, _peerLink) && link.IsConnected && _inputRequests.IsCurrent(generation))
+            if (sessionId is null || link is null) return;
+            if (notifyPeer && ReferenceEquals(link, _peerLink) && link.IsConnected)
             {
-                try { await link.SendInputStopAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
+                try { await link.SendInputStopAsync(sessionId, returnPosition).WaitAsync(TimeSpan.FromSeconds(2)); }
                 catch (TimeoutException) { await AppLogger.InfoAsync("Input stop notification timed out; local control released"); }
             }
+            else link.EndInputSession(sessionId);
         }
         finally { _inputReleaseGate.Release(); }
     }
@@ -730,7 +880,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private string _inputStatsText = "还没有转发过输入。";
 
     public bool ShareKeyboard { get => _shareKeyboard; set { if (SetProperty(ref _shareKeyboard, value)) _ = SaveShareFlagsAsync(); } }
-    public bool ShareMouse { get => _shareMouse; set { if (SetProperty(ref _shareMouse, value)) _ = SaveShareFlagsAsync(); } }
+    public bool ShareMouse
+    {
+        get => _shareMouse;
+        set
+        {
+            if (!SetProperty(ref _shareMouse, value)) return;
+            ResetEdgeHandoff();
+            _ = SaveShareFlagsAsync();
+        }
+    }
     public string InputStatsText { get => _inputStatsText; private set => SetProperty(ref _inputStatsText, value); }
 
     private async Task SaveShareFlagsAsync()
@@ -760,7 +919,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var failed = Interlocked.Read(ref _injectFailures);
         var devices = $"键盘{(_shareKeyboard ? "开" : "关")} · 鼠标{(_shareMouse ? "开" : "关")}";
         var last = _lastInputActivity is { } when ? $" · 最近 {when.ToLocalTime():HH:mm:ss}" : string.Empty;
-        InputStatsText = _activeInputMode?.Mode switch
+        var active = IsForwarding ? InputMode.LocalControlsPeer : IsReceivingInput ? InputMode.PeerControlsLocal : _activeInputMode?.Mode;
+        InputStatsText = active switch
         {
             InputMode.LocalControlsPeer => $"这台发出 {sent} 帧 · {devices}{last}",
             InputMode.PeerControlsLocal => $"这台注入 {applied} 帧 · 失败 {failed} 次 · {devices}{last}",
@@ -1063,7 +1223,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _lifetimeCancellation.Cancel();
         // 必须在任何 await 之前、也就是还在 UI 线程上释放：执行状态是按线程记的。
         _keepDisplayAwakeService.Dispose();
-        InputReceiver.ReleaseAll();
+        StopReceiving();
         if (_identificationPresenter is IDisposable presenter) presenter.Dispose();
         StopForwarding();
         if (_discovery is not null) { var discovery = _discovery; _discovery = null; await discovery.DisposeAsync(); }
@@ -1074,7 +1234,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         _lifetimeCancellation.Cancel();
         _keepDisplayAwakeService.Dispose();
-        InputReceiver.ReleaseAll();
+        StopReceiving();
         StopForwarding();
         if (_identificationPresenter is IDisposable presenter) presenter.Dispose();
         _ddcCiService.RequestShutdown();
