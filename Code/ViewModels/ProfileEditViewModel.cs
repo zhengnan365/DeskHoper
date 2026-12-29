@@ -65,11 +65,13 @@ public sealed class ProfileEditViewModel : ObservableObject
     private string _name;
     private ProfileProjectionOption? _selectedProjection;
     private bool _isReading;
+    private bool _linkInput;
     private string _statusMessage = string.Empty;
     public ProfileEditViewModel(SwitchProfile source, IReadOnlyList<MonitorViewModel> monitors, Func<Task>? identifyMonitors = null)
     {
         ProfileId = source.Id;
         _name = source.Name;
+        _linkInput = source.LinkInput;
         ProjectionOptions = [new("不修改投影模式", null), new("仅电脑屏幕", ProjectionMode.Internal), new("复制", ProjectionMode.Duplicate), new("扩展", ProjectionMode.Extend), new("仅第二屏幕", ProjectionMode.External)];
         SelectedProjection = ProjectionOptions.FirstOrDefault(option => option.Mode == source.ProjectionMode) ?? ProjectionOptions[0];
         var online = monitors.Where(monitor => monitor.IsExternal && monitor.IsDdcSupported).ToList();
@@ -89,6 +91,7 @@ public sealed class ProfileEditViewModel : ObservableObject
     public string? ProfileId { get; }
     public string WindowTitle => "编辑切换按钮";
     public string Name { get => _name; set { if (SetProperty(ref _name, value)) OnPropertyChanged(nameof(CanSave)); } }
+    public bool LinkInput { get => _linkInput; set => SetProperty(ref _linkInput, value); }
     public IReadOnlyList<ProfileProjectionOption> ProjectionOptions { get; }
     public ProfileProjectionOption? SelectedProjection { get => _selectedProjection; set => SetProperty(ref _selectedProjection, value); }
     public IReadOnlyList<ProfileEditRow> Rows { get; }
@@ -115,6 +118,6 @@ public sealed class ProfileEditViewModel : ObservableObject
     public SwitchProfile Build()
     {
         if (!CanSave) throw new InvalidOperationException("请填写名称并为显示器选择输入源。");
-        return new() { Id = ProfileId ?? Guid.NewGuid().ToString("N"), Name = Name.Trim(), ProjectionMode = SelectedProjection?.Mode, Monitors = Rows.Select(row => row.Build()).ToList() };
+        return new() { Id = ProfileId ?? Guid.NewGuid().ToString("N"), Name = Name.Trim(), ProjectionMode = SelectedProjection?.Mode, LinkInput = LinkInput, Monitors = Rows.Select(row => row.Build()).ToList() };
     }
 }

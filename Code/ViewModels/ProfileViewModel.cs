@@ -18,7 +18,9 @@ public sealed class ProfileViewModel : ObservableObject
     public string DisplayName => Name;
     public bool HasTargets => Profile.Monitors.Count > 0;
     public bool IsConfigured => HasTargets;
-    public string ConfigurationHint => IsConfigured ? ConnectionSummary : "尚未配置，请编辑选择显示器输入源";
+    public bool LinkInput => Profile.LinkInput;
+    public string LinkInputHint => Profile.LinkInput ? "切换后自动接管对端键鼠" : string.Empty;
+    public string ConfigurationHint => IsConfigured ? (Profile.LinkInput ? $"{ConnectionSummary} · 切换后自动接管对端键鼠" : ConnectionSummary) : "尚未配置，请编辑选择显示器输入源";
     /// 老配置可能只存了 DDC 数值、没有 InputKind，这时按内置默认映射认，和切换时用的口径一致。
     public string ConnectionSummary => string.Join(" + ", Profile.Monitors.Select(item => (item.InputKind ?? KindFromInputValue(item.Input)) switch { InputSourceKind.DisplayPort => "DP", InputSourceKind.UsbC => "Type-C", InputSourceKind.Hdmi => "HDMI", _ => "未知" }));
     private static InputSourceKind? KindFromInputValue(uint input) => input switch { 15 => InputSourceKind.DisplayPort, 16 => InputSourceKind.UsbC, 17 => InputSourceKind.Hdmi, _ => null };
@@ -34,8 +36,8 @@ public sealed class ProfileViewModel : ObservableObject
     public AsyncRelayCommand CommitRenameCommand { get; }
     public AsyncRelayCommand CancelRenameCommand { get; }
     private Task BeginRename() { EditableName = Name; IsEditingName = true; return Task.CompletedTask; }
-    private async Task CommitRename() { if (!IsEditingName) return; var name = EditableName.Trim(); if (name.Length == 0) { EditableName = Name; IsEditingName = false; return; } var oldName = Profile.Name; Profile = new SwitchProfile { Id = Profile.Id, Name = name, Monitors = Profile.Monitors, ProjectionMode = Profile.ProjectionMode }; if (_profileService is not null) await _profileService.RenameAsync(oldName, Profile); IsEditingName = false; OnPropertyChanged(nameof(Name)); OnPropertyChanged(nameof(DisplayName)); }
+    private async Task CommitRename() { if (!IsEditingName) return; var name = EditableName.Trim(); if (name.Length == 0) { EditableName = Name; IsEditingName = false; return; } var oldName = Profile.Name; Profile = new SwitchProfile { Id = Profile.Id, Name = name, Monitors = Profile.Monitors, ProjectionMode = Profile.ProjectionMode, LinkInput = Profile.LinkInput }; if (_profileService is not null) await _profileService.RenameAsync(oldName, Profile); IsEditingName = false; OnPropertyChanged(nameof(Name)); OnPropertyChanged(nameof(DisplayName)); }
     private Task CancelRename() { EditableName = Name; IsEditingName = false; return Task.CompletedTask; }
-    internal void ReplaceProfile(SwitchProfile profile) { Profile = profile; OnPropertyChanged(nameof(ConnectionSummary)); OnPropertyChanged(nameof(HasTargets)); OnPropertyChanged(nameof(IsConfigured)); OnPropertyChanged(nameof(ConfigurationHint)); }
-    internal void UpdateProfile(SwitchProfile profile) { Profile = profile; OnPropertyChanged(nameof(Name)); OnPropertyChanged(nameof(DisplayName)); OnPropertyChanged(nameof(ConnectionSummary)); OnPropertyChanged(nameof(HasTargets)); OnPropertyChanged(nameof(IsConfigured)); OnPropertyChanged(nameof(ConfigurationHint)); OnPropertyChanged(nameof(ProjectionMode)); }
+    internal void ReplaceProfile(SwitchProfile profile) { Profile = profile; OnPropertyChanged(nameof(ConnectionSummary)); OnPropertyChanged(nameof(HasTargets)); OnPropertyChanged(nameof(IsConfigured)); OnPropertyChanged(nameof(LinkInput)); OnPropertyChanged(nameof(LinkInputHint)); OnPropertyChanged(nameof(ConfigurationHint)); }
+    internal void UpdateProfile(SwitchProfile profile) { Profile = profile; OnPropertyChanged(nameof(Name)); OnPropertyChanged(nameof(DisplayName)); OnPropertyChanged(nameof(ConnectionSummary)); OnPropertyChanged(nameof(HasTargets)); OnPropertyChanged(nameof(IsConfigured)); OnPropertyChanged(nameof(LinkInput)); OnPropertyChanged(nameof(LinkInputHint)); OnPropertyChanged(nameof(ConfigurationHint)); OnPropertyChanged(nameof(ProjectionMode)); }
 }
