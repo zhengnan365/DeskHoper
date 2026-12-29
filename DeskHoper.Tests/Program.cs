@@ -13,6 +13,7 @@ if (args.Contains("--network-reliability")) { await NetworkReliabilityTests.RunA
 await ConfigurationReliabilityTests.RunAsync();
 await ProfileConfigurationTests.RunAsync();
 await RunInputTestsAsync();
+await DesktopLinkTests.RunAsync();
 await DisplayReliabilityTests.RunAsync();
 await NetworkReliabilityTests.RunAsync();
 DisplayRefreshTests.Run();

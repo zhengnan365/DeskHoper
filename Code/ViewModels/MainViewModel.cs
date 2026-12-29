@@ -166,6 +166,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _peerLink.InputRejected += (reason, requestId) => DispatchPeerInputAction(() =>
         {
             if (!_inputRequests.TryAccept(requestId, out _)) return;
+            NotifyLinkTakeoverRejected(requestId, reason);
             StopForwarding(); InputErrorText = reason;
         });
         _peerLink.InputSessionStopped += id => DispatchPeerInputAction(() => HandlePeerStop(id));
@@ -230,6 +231,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             // Invalidate clipboard callbacks immediately, before anything is queued on the UI dispatcher.
             var disconnected = Interlocked.Increment(ref _inputConnectionVersion);
             _inputRequests.Invalidate();
+            NotifyLinkTakeoverDisconnected();
             _forwarder?.Dispose();
             PeerDisconnected?.Invoke();
             DispatchInputAction(() =>
@@ -651,6 +653,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var request = _inputRequests.Begin();
         _inputId = request.Id;
         _edgeSession = edgePosition.HasValue;
+        AttachLinkTakeoverRequest(request.Id, request.Generation);
         RefreshInputStatus();
         ObserveInputAsync(() => WatchInputRequestAsync(request.Generation));
         var sent = edgePosition.HasValue
@@ -659,6 +662,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (!sent && _inputRequests.IsCurrent(request.Generation))
         {
             link.EndInputSession(request.Id);
+            NotifyLinkTakeoverFailed(request.Id, "接管请求发不出去，链路可能已经断了。");
             StopForwarding();
             InputErrorText = "接管请求发不出去，链路可能已经断了。";
         }
@@ -668,6 +672,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (!await _inputRequests.WaitForTimeoutAsync(generation, _lifetimeCancellation.Token)) return;
         InputErrorText = "对端未及时确认接管，本机键鼠可用。";
+        NotifyLinkTakeoverTimedOut(generation, InputErrorText);
         await ReleaseInputCoreAsync(false);
     }
 
@@ -730,11 +735,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (requestId is null || _inputId != requestId || mode != (int)InputMode.LocalControlsPeer
             || !_inputRequests.TryAccept(requestId, out var generation)) return;
-        if (_forwarder is not null || !CanStartForwarding || _lifetimeCancellation.IsCancellationRequested) return;
+        if (_forwarder is not null || !CanStartForwarding || _lifetimeCancellation.IsCancellationRequested)
+        {
+            NotifyLinkTakeoverFailed(requestId, "键鼠接管未能启动，本机键鼠可用。");
+            return;
+        }
         var link = _peerLink;
-        if (link is null || !link.IsConnected) return;
+        if (link is null || !link.IsConnected)
+        {
+            NotifyLinkTakeoverDisconnected();
+            return;
+        }
         if (_edgeSession && EdgeHandoffService.IsBusy())
         {
+            NotifyLinkTakeoverFailed(requestId, "边缘穿越进行中，键鼠接管已取消。");
             await ReleaseInputCoreAsync(true);
             return;
         }
@@ -762,15 +776,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             || !link.IsConnected || !CanStartForwarding || _lifetimeCancellation.IsCancellationRequested)
         {
             forwarder.Dispose();
+            NotifyLinkTakeoverFailed(requestId, "键鼠接管已取消，本机键鼠可用。");
             return;
         }
         if (!result.Success || !forwarder.IsRunning)
         {
             InputErrorText = result.Error ?? forwarder.FailureReason ?? "输入接管启动失败，本机键鼠已恢复。";
+            NotifyLinkTakeoverFailed(requestId, InputErrorText);
             await ReleaseInputCoreAsync(false);
             return;
         }
         IsForwarding = true;
+        NotifyLinkTakeoverAccepted(requestId);
         _ = AppLogger.InfoAsync($"Input forwarding armed, mode {mode}");
         await forwarder.Completion;
         if (ReferenceEquals(_forwarder, forwarder))
@@ -799,6 +816,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void StopForwarding()
     {
+        var sessionId = _inputId;
         ClearInputSession();
         _inputRequests.Invalidate();
         Interlocked.Increment(ref _inputSelectionVersion);
@@ -806,6 +824,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _forwarder = null;
         forwarder?.Dispose();
         IsForwarding = false;
+        NotifyLinkTakeoverCancelled(sessionId, "键鼠接管已取消，本机键鼠可用。");
         RefreshInputStatus();
     }
 
@@ -1068,24 +1087,31 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task ExecuteProfileAsync(ProfileViewModel profile)
     {
+        if (profile.Profile.LinkInput) { await ExecuteLinkedProfileAsync(profile); return; }
         if (IsSwitching) return;
         if (!profile.IsConfigured) { Status = "切换配置尚未完成，请点击编辑选择显示器输入源"; return; }
         IsSwitching = true;
         try
         {
-            Status = $"正在切换到{profile.Name}…";
-            var version = ++_switchValidationVersion;
-            var result = await _profileExecutionService.ApplyAsync(profile.Profile, _lifetimeCancellation.Token);
-            foreach (var monitor in Monitors.ToArray())
-                if (result.InputResults.TryGetValue(monitor.Id, out var input) && input.Succeeded)
-                    await monitor.ReadInputCommand.ExecuteAsync();
-            if (result.ProjectionResult?.AppliedMode is { } applied) SelectProjectionMode(applied);
-            profile.LastSwitchResult = result.Succeeded ? "切换成功" : result.HasAnySuccess ? "部分切换成功" : "切换失败";
-            CurrentProfile = result.Succeeded ? profile : null;
-            Status = result.Succeeded ? $"已切换到{profile.Name}" : $"{profile.LastSwitchResult}：{result.FailureDetails}";
-            _ = RevalidateAfterSwitchAsync(version, result.Succeeded);
+            await SwitchProfileDisplayAsync(profile, _lifetimeCancellation.Token);
         }
         finally { IsSwitching = false; }
+    }
+
+    private async Task<ProfileExecutionResult> SwitchProfileDisplayAsync(ProfileViewModel profile, CancellationToken cancellationToken, bool keepStatusAfterRevalidate = false)
+    {
+        Status = $"正在切换到{profile.Name}…";
+        var version = ++_switchValidationVersion;
+        var result = await _profileExecutionService.ApplyAsync(profile.Profile, cancellationToken);
+        foreach (var monitor in Monitors.ToArray())
+            if (result.InputResults.TryGetValue(monitor.Id, out var input) && input.Succeeded)
+                await monitor.ReadInputCommand.ExecuteAsync();
+        if (result.ProjectionResult?.AppliedMode is { } applied) SelectProjectionMode(applied);
+        profile.LastSwitchResult = result.Succeeded ? "切换成功" : result.HasAnySuccess ? "部分切换成功" : "切换失败";
+        CurrentProfile = result.Succeeded ? profile : null;
+        Status = result.Succeeded ? $"已切换到{profile.Name}" : $"{profile.LastSwitchResult}：{result.FailureDetails}";
+        _ = RevalidateAfterSwitchAsync(version, !keepStatusAfterRevalidate && result.Succeeded);
+        return result;
     }
 
     private int _unknownInputPolls;
@@ -1181,7 +1207,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             var kind = source switch { MonitorInputSource.DisplayPort => InputSourceKind.DisplayPort, MonitorInputSource.UsbC => InputSourceKind.UsbC, MonitorInputSource.Hdmi => InputSourceKind.Hdmi, _ => throw new InvalidOperationException() };
             targets.Add(new SwitchProfileMonitor { StableId = monitor.StableId, InputKind = kind, Input = value.Value, DisplayName = monitor.DisplayTitle, DisplayNumber = monitor.DisplayNumber, Model = monitor.Model });
         }
-        var updated = new SwitchProfile { Id = profile.Profile.Id, Name = profile.Name, ProjectionMode = profile.ProjectionMode, Monitors = targets };
+        var updated = new SwitchProfile { Id = profile.Profile.Id, Name = profile.Name, ProjectionMode = profile.ProjectionMode, LinkInput = profile.Profile.LinkInput, Monitors = targets };
         await _profileService.UpdateAsync(updated);
         profile.ReplaceProfile(updated);
         UpdateCurrentProfileFromInputs();

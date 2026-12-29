@@ -6,6 +6,7 @@ public sealed class SwitchProfile
     public required string Name { get; init; }
     public List<SwitchProfileMonitor> Monitors { get; init; } = [];
     public ProjectionMode? ProjectionMode { get; init; }
+    public bool LinkInput { get; init; }
 }
 
 public sealed class SwitchProfileMonitor

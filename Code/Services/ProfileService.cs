@@ -20,7 +20,7 @@ public sealed class ProfileService(string? filePath = null) : JsonFileService<Li
             if (index >= 0)
             {
                 var current = profiles[index];
-                profiles[index] = new SwitchProfile { Id = current.Id, Name = renamed.Name, Monitors = current.Monitors, ProjectionMode = current.ProjectionMode };
+                profiles[index] = new SwitchProfile { Id = current.Id, Name = renamed.Name, Monitors = current.Monitors, ProjectionMode = current.ProjectionMode, LinkInput = current.LinkInput };
             }
             return profiles;
         }, cancellationToken);
@@ -43,7 +43,8 @@ public sealed class ProfileService(string? filePath = null) : JsonFileService<Li
             {
                 var current = profiles[index];
                 var template = defaults.FirstOrDefault(item => item.Id == current.Id && item.Name == current.Name);
-                if (current.Monitors.Count == 0 && current.ProjectionMode == ProjectionMode.Extend && template is not null) profiles[index] = template;
+                if (current.Monitors.Count == 0 && current.ProjectionMode == ProjectionMode.Extend && template is not null)
+                    profiles[index] = new SwitchProfile { Id = template.Id, Name = template.Name, Monitors = template.Monitors, ProjectionMode = template.ProjectionMode, LinkInput = current.LinkInput };
             }
             return profiles;
         }, cancellationToken);
@@ -81,6 +82,7 @@ public sealed class ProfileService(string? filePath = null) : JsonFileService<Li
         Id = string.IsNullOrWhiteSpace(profile.Id) ? profile.Name switch { "台式机" => "desktop", "笔记本" => "laptop", _ => "legacy-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(profile.Name))) } : profile.Id,
         Name = profile.Name,
         ProjectionMode = profile.ProjectionMode,
+        LinkInput = profile.LinkInput,
         Monitors = profile.Monitors.Select(target => new SwitchProfileMonitor { DisplayName = target.DisplayName, DisplayNumber = target.DisplayNumber, Model = target.Model, MonitorId = target.MonitorId, StableId = target.StableId ?? (LooksLikeStableId(target.MonitorId) ? target.MonitorId : null), Input = target.Input, InputKind = target.InputKind }).ToList()
     };
     private static bool LooksLikeStableId(string? value) => !string.IsNullOrWhiteSpace(value) && value.Count(character => character == '|') >= 2;

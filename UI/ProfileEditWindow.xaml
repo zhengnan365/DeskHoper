@@ -13,7 +13,11 @@
         <ComboBox ItemsSource="{Binding Options}" SelectedItem="{Binding SelectedOption}" IsEnabled="{Binding IsEditable}" DisplayMemberPath="Label" Height="34" VerticalContentAlignment="Center"/>
       </StackPanel></Border>
     </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
-    <Grid Margin="0,0,0,22"><Grid.ColumnDefinitions><ColumnDefinition Width="90"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="投影模式" Style="{StaticResource BodyText}" VerticalAlignment="Center"/><ComboBox Grid.Column="1" ItemsSource="{Binding ProjectionOptions}" SelectedItem="{Binding SelectedProjection}" DisplayMemberPath="Label" Height="34" VerticalContentAlignment="Center"/></Grid>
+    <Grid Margin="0,0,0,14"><Grid.ColumnDefinitions><ColumnDefinition Width="90"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="投影模式" Style="{StaticResource BodyText}" VerticalAlignment="Center"/><ComboBox Grid.Column="1" ItemsSource="{Binding ProjectionOptions}" SelectedItem="{Binding SelectedProjection}" DisplayMemberPath="Label" Height="34" VerticalContentAlignment="Center"/></Grid>
+    <StackPanel Margin="0,0,0,22">
+      <CheckBox Content="切换后自动接管对端键鼠" IsChecked="{Binding LinkInput}" VerticalAlignment="Center"/>
+      <TextBlock Text="开启后，切换显示器成功时会自动发起本端键鼠接管；对端未连接或切换失败时不接管。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+    </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right"><Button Content="取消" IsCancel="True" Style="{StaticResource CompactButton}" Width="88" Height="36" Margin="0,0,8,0"/><Button Content="保存" IsDefault="True" Style="{StaticResource CompactButton}" Width="88" Height="36" Click="Save_Click" IsEnabled="{Binding CanSave}"/></StackPanel>
   </StackPanel></ScrollViewer>
 </Window>
