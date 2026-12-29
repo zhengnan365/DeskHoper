@@ -74,6 +74,8 @@ internal static class ClipboardFileTests
         }
         finally { settingsRoot.Delete(recursive: true); }
 
+        await CheckCoordinatorFilesAsync();
+
         // TLS 回环：SendClipboardFilesAsync 必须带 Clipboard=true 到达、落盘且不改旧 SendFilesAsync 的 false 行为。
         var root = Directory.CreateTempSubdirectory("deskhoper-fileclip-loopback-");
         try
@@ -114,8 +116,60 @@ internal static class ClipboardFileTests
         finally { root.Delete(recursive: true); }
     }
 
+    private static async Task CheckCoordinatorFilesAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("deskhoper-fileclip-coordinator-");
+        try
+        {
+            var first = Path.Combine(root.FullName, "first.txt");
+            var second = Path.Combine(root.FullName, "second.txt");
+            await File.WriteAllTextAsync(first, "first");
+            await File.WriteAllTextAsync(second, "second");
+            var fake = new FakeErrorClipboard();
+            using var coordinator = new ClipboardCoordinator(fake.Read, () => fake.Sequence,
+                text => { fake.Text = text; fake.Files = []; fake.Sequence++; },
+                paths => { fake.Text = null; fake.Files = paths.ToList(); fake.Sequence++; },
+                _ => Task.CompletedTask);
+            var localFiles = new List<IReadOnlyList<string>>();
+            var localTexts = new List<string>();
+            coordinator.LocalFilesChanged += paths => localFiles.Add(paths);
+            coordinator.LocalTextChanged += text => localTexts.Add(text);
+
+            await coordinator.ReadLocalAsync(true);
+            fake.SetFiles([first], "synthesized path text");
+            await coordinator.ReadLocalAsync(false);
+            Check(localFiles.Count == 1 && localFiles[0].SequenceEqual([first]) && localTexts.Count == 0,
+                "复制文件时必须只触发文件同步，不额外发送系统合成的文本");
+
+            await coordinator.ApplyRemoteFilesAsync([second]);
+            Check(fake.Files.SequenceEqual([second]), "远端文件列表必须写入本地剪贴板");
+            await coordinator.ReadLocalAsync(false);
+            Check(localFiles.Count == 1, "远端写入文件后的剪贴板通知不得回声发送");
+
+            fake.SetText("plain text");
+            await coordinator.ReadLocalAsync(false);
+            Check(localTexts.SequenceEqual(["plain text"]) && localFiles.Count == 1,
+                "文件切回文本后必须正常同步文本");
+
+            fake.SetFiles([first], "synthesized path text");
+            await coordinator.ReadLocalAsync(false);
+            Check(localFiles.Count == 2 && localTexts.Count == 1, "文本切回文件后必须重新触发文件同步");
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     private static void Check(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private sealed class FakeErrorClipboard
+    {
+        public string? Text;
+        public IReadOnlyList<string> Files = [];
+        public uint Sequence = 1;
+        public ClipboardRead Read() => new(true, Text, null, Files);
+        public void SetText(string? text) { Text = text; Files = []; Sequence++; }
+        public void SetFiles(IReadOnlyList<string> files, string? text = null) { Text = text; Files = files; Sequence++; }
     }
 }

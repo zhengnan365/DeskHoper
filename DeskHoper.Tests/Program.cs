@@ -13,7 +13,6 @@ if (args.Contains("--network-reliability")) { await NetworkReliabilityTests.RunA
 await ConfigurationReliabilityTests.RunAsync();
 await ProfileConfigurationTests.RunAsync();
 await RunInputTestsAsync();
-await DesktopLinkTests.RunAsync();
 await DisplayReliabilityTests.RunAsync();
 await NetworkReliabilityTests.RunAsync();
 DisplayRefreshTests.Run();
@@ -30,6 +29,7 @@ static async Task RunInputTestsAsync()
     await InputSessionTests.RunAsync();
     await InputLoopbackTests.RunAsync();
     await ClipboardFileTests.RunAsync();
+    await DesktopLinkTests.RunAsync();
 }
 
 var failures = new List<string>();
