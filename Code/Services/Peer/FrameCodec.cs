@@ -25,7 +25,10 @@ public enum FrameType : byte
     InputStop = 23,
     Keyboard = 24,
     Mouse = 25,
-    InputMode = 26
+    InputMode = 26,
+    SessionKeyboard = 27,
+    SessionMouse = 28,
+    InputSnapshot = 29
 }
 
 public readonly record struct Frame(FrameType Type, byte[] Payload);

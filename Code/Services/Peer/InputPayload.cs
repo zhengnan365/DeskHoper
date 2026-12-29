@@ -13,6 +13,49 @@ public static class InputPayload
 {
     public const int KeyboardSize = 6;
     public const int MouseSize = 16;
+    // 新版键鼠、快照和 Stop 共用前缀：[requestId 的 Guid 字节][本方向从 1 开始的 UInt64 小端序号]。
+    internal const int SessionHeaderSize = 16 + sizeof(ulong);
+
+    internal static Frame WithSession(FrameType type, Guid id, ulong sequence, ReadOnlySpan<byte> body)
+    {
+        var payload = new byte[SessionHeaderSize + body.Length];
+        id.TryWriteBytes(payload);
+        BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(16), sequence);
+        body.CopyTo(payload.AsSpan(SessionHeaderSize));
+        return new Frame(type, payload);
+    }
+
+    internal static bool MatchesSession(ReadOnlySpan<byte> payload, Guid id, ulong sequence) =>
+        payload.Length >= SessionHeaderSize && new Guid(payload[..16]) == id &&
+        BinaryPrimitives.ReadUInt64LittleEndian(payload[16..]) == sequence;
+
+    // 快照正文：[鼠标按钮掩码 1 字节][若干个小端 VK]。帧长度已经给出了 VK 数量。
+    internal static byte[] Write(InputSnapshot snapshot)
+    {
+        if (snapshot.Buttons > 7 || snapshot.Keys.Length > 255) throw new InvalidDataException("输入快照越界。");
+        var payload = new byte[1 + sizeof(ushort) * snapshot.Keys.Length];
+        payload[0] = snapshot.Buttons;
+        for (var i = 0; i < snapshot.Keys.Length; i++)
+        {
+            var key = snapshot.Keys[i];
+            if (key is 0 or > 255) throw new InvalidDataException("快照虚拟键码越界。");
+            BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(1 + i * sizeof(ushort)), key);
+        }
+        return payload;
+    }
+
+    internal static InputSnapshot ReadSnapshot(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length % 2 != 1 || payload.Length > 1 + 255 * sizeof(ushort) || payload[0] > 7)
+            throw new InvalidDataException("输入快照格式错误。");
+        var keys = new ushort[payload.Length / 2];
+        for (var i = 0; i < keys.Length; i++)
+        {
+            keys[i] = BinaryPrimitives.ReadUInt16LittleEndian(payload[(1 + i * sizeof(ushort))..]);
+            if (keys[i] is 0 or > 255) throw new InvalidDataException("快照虚拟键码越界。");
+        }
+        return new InputSnapshot(keys, payload[0]);
+    }
 
     public static byte[] Write(KeyboardInput input)
     {
