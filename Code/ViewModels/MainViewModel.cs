@@ -574,6 +574,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (_activeInputMode?.Mode != InputMode.LocalControlsPeer || _isForwarding || _forwarder is not null || _inputRequests.HasPending || _lifetimeCancellation.IsCancellationRequested) return;
         InputErrorText = null;
         var request = _inputRequests.Begin();
+        ObserveInputAsync(() => WatchInputRequestAsync(request.Generation));
         if (!await link.SendInputArmAsync((int)InputMode.LocalControlsPeer, request.Id) && _inputRequests.IsCurrent(request.Generation))
         {
             _inputRequests.Invalidate();
@@ -581,8 +582,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private async Task WatchInputRequestAsync(long generation)
+    {
+        if (!await _inputRequests.WaitForTimeoutAsync(generation, _lifetimeCancellation.Token)) return;
+        InputErrorText = "对端未及时确认接管，本机键鼠可用。";
+        await ReleaseInputCoreAsync(false);
+    }
+
     /// 对面选"共用本端"，这台自动切到"共用远端"，反过来也一样。对面不用再点一次。
-    /// 但自动切的只是卡片，不是接管：真正开始屏蔽键盘仍要对面点"接管"并拿到这台确认。
+    /// 只有当前请求收到确认后，控制端才开始拦截本机输入。
     private void OnPeerInputModeChanged(int peerIndex) => ObserveInputAsync(() => ApplyInputModeAsync(peerIndex switch
     {
         (int)InputMode.LocalControlsPeer => (int)InputMode.PeerControlsLocal,

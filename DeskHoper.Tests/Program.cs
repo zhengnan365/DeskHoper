@@ -4,6 +4,7 @@ using MonitorSwitch.Models;
 using MonitorSwitch.Services;
 using MonitorSwitch.ViewModels;
 
+if (args.Contains("--input")) { await RunInputTestsAsync(); return; }
 if (args.Contains("--configuration")) { await ConfigurationLocationTests.RunAsync(); await ConfigurationReliabilityTests.RunAsync(); await ProfileConfigurationTests.RunAsync(); return; }
 await ConfigurationLocationTests.RunAsync();
 if (args.Contains("--display-refresh")) { DisplayRefreshTests.Run(); return; }
@@ -11,10 +12,17 @@ if (args.Contains("--display-reliability")) { await DisplayReliabilityTests.RunA
 if (args.Contains("--network-reliability")) { await NetworkReliabilityTests.RunAsync(); return; }
 await ConfigurationReliabilityTests.RunAsync();
 await ProfileConfigurationTests.RunAsync();
-await InputClipboardReliabilityTests.RunAsync();
+await RunInputTestsAsync();
 await DisplayReliabilityTests.RunAsync();
 await NetworkReliabilityTests.RunAsync();
 DisplayRefreshTests.Run();
+
+static async Task RunInputTestsAsync()
+{
+    await InputClipboardReliabilityTests.RunAsync();
+    await InputTimeoutTests.RunAsync();
+}
+
 var failures = new List<string>();
 Assert(ProjectionService.GetDisplaySwitchArgument(ProjectionMode.Internal) == "/internal", "仅电脑屏幕必须映射 /internal");
 Assert(ProjectionService.GetDisplaySwitchArgument(ProjectionMode.Duplicate) == "/clone", "复制必须映射 /clone");
