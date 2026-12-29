@@ -28,7 +28,8 @@ public enum FrameType : byte
     InputMode = 26,
     SessionKeyboard = 27,
     SessionMouse = 28,
-    InputSnapshot = 29
+    InputSnapshot = 29,
+    ClipboardImage = 30
 }
 
 public readonly record struct Frame(FrameType Type, byte[] Payload);
@@ -36,7 +37,7 @@ public readonly record struct Frame(FrameType Type, byte[] Payload);
 /// 帧格式：[1 字节类型][4 字节大端负载长度][负载]。
 public static class FrameCodec
 {
-    public const int MaxPayloadBytes = 1024 * 1024;
+    public const int MaxPayloadBytes = 12 * 1024 * 1024;
 
     /// <summary>
     /// 超过这个量的载荷不合成一次写：文件块有 256KB，为了省一个头而整体多拷一份不值。

@@ -75,6 +75,8 @@ public sealed class PeerLink : IAsyncDisposable
     public bool IsConnected => _session is not null;
     public event Action? StateChanged;
     public event Action<string>? TextReceived;
+    /// 对端发来的剪贴板图片（PNG 字节，已校验）。回调在读循环线程上触发。
+    public event Action<byte[]>? ClipboardImageReceived;
     /// 对端要发文件时由界面决定收不收（后台线程调用，实现自己负责切回 UI 线程）。
     public Func<FileOffer, Task<bool>>? OfferHandler { get; set; }
     public event Action<IReadOnlyList<string>>? FilesReceived;
@@ -103,6 +105,7 @@ public sealed class PeerLink : IAsyncDisposable
     /// 只有本机确实被选成被控端才置位，配对成功本身不等于能把输入注到这台机器上。
     public bool AcceptingInput { get { lock (_sessionLock) return _session?.Input.AcceptingInput == true; } }
     public bool SupportsInputSessions => _session?.Input.SupportsSessions == true;
+    public bool SupportsClipboardImage => _session?.ClipboardImageProtocol >= 1;
     public void SetAcceptingInput(bool accepting)
     {
         lock (_sessionLock) _session?.Input.SetAcceptingInput(accepting);
@@ -319,13 +322,14 @@ public sealed class PeerLink : IAsyncDisposable
         // 广播的名字必须来自配置；纯客户端一侧不会走 StartAsync，所以这里补一次读取。
         LocalName = (await _settingsService.LoadAsync(cancellationToken)).LocalName;
         var nonce = RandomNumberGenerator.GetBytes(32);
-        await WriteFrameAsync(ssl, FrameType.Identity, Body(new IdentityPayload(LocalName, Convert.ToBase64String(_identity.CertificateDer), Convert.ToBase64String(nonce), 3, 1, InputSession.Protocol)), cancellationToken);
+        await WriteFrameAsync(ssl, FrameType.Identity, Body(new IdentityPayload(LocalName, Convert.ToBase64String(_identity.CertificateDer), Convert.ToBase64String(nonce), 3, 1, InputSession.Protocol, ClipboardImageProtocol: 1)), cancellationToken);
         X509Certificate2? peerCertificate = null;
         var peerName = "对端";
         var peerNonce = string.Empty;
         var outgoingCode = code;
         var fileProtocol = 0;
         var inputProtocol = 0;
+        var clipboardImageProtocol = 0;
         var verified = false;
         try
         {
@@ -345,6 +349,7 @@ public sealed class PeerLink : IAsyncDisposable
                         peerName = payload.Name;
                         fileProtocol = payload.FileProtocol;
                         inputProtocol = payload.InputProtocol;
+                        clipboardImageProtocol = payload.ClipboardImageProtocol;
                         peerNonce = payload.Nonce;
                         await WriteFrameAsync(ssl, FrameType.Proof, Body(new ProofPayload(Convert.ToBase64String(_identity.Sign(Convert.FromBase64String(peerNonce))), outgoingCode)), cancellationToken);
                         outgoingCode = null;
@@ -382,7 +387,7 @@ public sealed class PeerLink : IAsyncDisposable
                             // 先 Adopt 再回 Paired：否则对端收到 Paired 时本机状态还没切过来，会短暂出现“已连接但发文本失败”。
                             // Connected 回调可能同步发起接管。让首个 Arm 排在 Paired 之后，避免被对端握手循环丢弃。
                             var paired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                            Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol, inputProtocol)
+                            Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol, inputProtocol, clipboardImageProtocol)
                                 { InputWrite = paired.Task }, cancellationToken);
                             try
                             {
@@ -400,7 +405,7 @@ public sealed class PeerLink : IAsyncDisposable
                         if (peerCertificate is null || !verified) throw new InvalidDataException("对端尚未完成身份校验。");
                         var fingerprint = PeerIdentity.FingerprintOf(peerCertificate.RawData);
                         await _settingsService.PinAsync(fingerprint, peerName, cancellationToken);
-                        Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol, inputProtocol), cancellationToken);
+                        Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol, inputProtocol, clipboardImageProtocol), cancellationToken);
                         return _session;
                     }
                     case FrameType.Rejected:
@@ -485,6 +490,18 @@ public sealed class PeerLink : IAsyncDisposable
                         {
                             _ = AppLogger.InfoAsync($"Text frame received: {text.Length} chars");
                             TextReceived?.Invoke(text);
+                        }
+                        break;
+                    case FrameType.ClipboardImage:
+                        if (ClipboardImagePolicy.CanSend(frame.Value.Payload))
+                        {
+                            _ = AppLogger.InfoAsync($"Clipboard image frame received: {frame.Value.Payload.Length} bytes");
+                            try { ClipboardImageReceived?.Invoke(frame.Value.Payload); }
+                            catch (Exception ex) { _ = AppLogger.ErrorAsync("Clipboard image handler failed", ex); }
+                        }
+                        else
+                        {
+                            _ = AppLogger.InfoAsync($"Clipboard image frame ignored: invalid payload ({frame.Value.Payload.Length} bytes).");
                         }
                         break;
                     case FrameType.Rejected:
@@ -740,6 +757,42 @@ public sealed class PeerLink : IAsyncDisposable
         }
     }
 
+    public async Task<bool> SendClipboardImageAsync(byte[] png)
+    {
+        if (!ClipboardImagePolicy.IsValidPng(png))
+        {
+            LastError = "剪贴板图片数据无效。";
+            await AppLogger.InfoAsync("Clipboard image send rejected: invalid PNG payload.");
+            return false;
+        }
+        if (!ClipboardImagePolicy.IsWithinLimit(png.Length))
+        {
+            LastError = ClipboardImagePolicy.TooLargeMessage;
+            await AppLogger.InfoAsync($"Clipboard image send rejected: {png.Length} bytes exceeds limit.");
+            return false;
+        }
+        var session = _session;
+        if (session is null) return false;
+        if (session.ClipboardImageProtocol < 1)
+        {
+            LastError = "对端版本不支持图片剪贴板同步，请将两端升级到最新版。";
+            await AppLogger.InfoAsync("Clipboard image send skipped: peer does not support clipboard images.");
+            return false;
+        }
+        try
+        {
+            await WriteFrameAsync(session.Stream, FrameType.ClipboardImage, png, session.CancellationToken);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_session, session) && !session.CancellationToken.IsCancellationRequested)
+                LastError = $"剪贴板图片发送失败：{ex.Message}";
+            _ = AppLogger.ErrorAsync("Clipboard image send failed", ex);
+            return false;
+        }
+    }
+
     public Task<bool> SendFilesAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
         SendFilesCoreAsync(paths, fromClipboard: false, cancellationToken);
 
@@ -933,7 +986,7 @@ public sealed class PeerLink : IAsyncDisposable
         await Task.CompletedTask;
     }
 
-    private sealed record IdentityPayload(string Name, string Certificate, string Nonce, int FileProtocol = 0, int SecurityProtocol = 0, int InputProtocol = 0);
+    private sealed record IdentityPayload(string Name, string Certificate, string Nonce, int FileProtocol = 0, int SecurityProtocol = 0, int InputProtocol = 0, int ClipboardImageProtocol = 0);
     private sealed record ProofPayload(string Signature, string? Code);
     private sealed record RejectPayload(string Reason);
     private sealed record TextPayload(string Text);
@@ -946,11 +999,12 @@ public sealed class PeerLink : IAsyncDisposable
         private readonly CancellationTokenSource _lifetime = new();
         private int _closed;
 
-        public PeerSession(TcpClient client, SslStream stream, string peerName, string peerFingerprint, int fileProtocol, int inputProtocol)
+        public PeerSession(TcpClient client, SslStream stream, string peerName, string peerFingerprint, int fileProtocol, int inputProtocol, int clipboardImageProtocol)
         {
             Client = client;
             Stream = stream;
             FileProtocol = fileProtocol;
+            ClipboardImageProtocol = clipboardImageProtocol;
             Input = new InputSession(inputProtocol);
             PeerName = peerName;
             PeerFingerprint = peerFingerprint;
@@ -958,6 +1012,7 @@ public sealed class PeerLink : IAsyncDisposable
         }
 
         public int FileProtocol { get; }
+        public int ClipboardImageProtocol { get; }
         public InputSession Input { get; }
         public Task<bool> InputWrite = Task.FromResult(true);
         public Task<bool> InputAckWrite = Task.FromResult(true);

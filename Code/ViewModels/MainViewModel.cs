@@ -160,6 +160,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _peerLink = new PeerLink(_peerSettingsService, PeerIdentity.LoadOrCreate($"DeskHoper Peer {Environment.MachineName}"));
         _peerLink.StateChanged += OnPeerStateChanged;
         _peerLink.TextReceived += text => RemoteClipboardTextHandler?.Invoke(text);
+        _peerLink.ClipboardImageReceived += png => RemoteClipboardImageHandler?.Invoke(png);
         _peerLink.OfferHandler = offer => PeerOfferHandler is { } handler ? handler(offer) : Task.FromResult(false);
         _peerLink.InputArmRequested += (mode, requestId) => DispatchPeerInputAction(() => ObserveInputAsync(() => HandleInputArmAsync(mode, requestId)));
         _peerLink.InputAcked += (mode, requestId) => DispatchPeerInputAction(() => ObserveInputAsync(() => StartForwardingAsync(mode, requestId)));

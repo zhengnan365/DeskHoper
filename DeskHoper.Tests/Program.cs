@@ -20,6 +20,7 @@ DisplayRefreshTests.Run();
 static async Task RunInputTestsAsync()
 {
     await InputClipboardReliabilityTests.RunAsync();
+    await ClipboardImageTests.RunAsync();
     await InputTimeoutTests.RunAsync();
     EdgeHandoffTests.Run();
     await PeerWriteSchedulerTests.RunAsync();
