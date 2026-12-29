@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Input;
@@ -37,6 +38,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _transferTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _inputProbeTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
     private HwndSource? _displayEventSource;
+    private static readonly uint WakeWindowMessage = RegisterWindowMessage("DeskHoper.WakeMainWindow-7f12d6c1");
     public string DisplayStatusText { get => (string)GetValue(DisplayStatusTextProperty); private set => SetValue(DisplayStatusTextProperty, value); }
     public MainWindow()
     {
@@ -55,6 +57,7 @@ public partial class MainWindow : Window
         _viewModel.PropertyChanged += ViewModel_PropertyChanged;
         Loaded += async (_, _) =>
         {
+            (System.Windows.Application.Current as App)?.NotifyMainWindowReady(this);
             try
             {
                 _monitorOrder.AddRange(await _monitorPreferences.GetOrderAsync());
@@ -164,6 +167,12 @@ public partial class MainWindow : Window
 
     private nint DisplayEventHook(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
+        if (msg == (int)WakeWindowMessage)
+        {
+            BringToFrontFromExternalLaunch();
+            handled = true;
+            return nint.Zero;
+        }
         // 只接收通知，不拦截系统消息，也不在消息回调里调用 DDC。
         if (msg == 0x007E) _viewModel.ScheduleDisplayRefresh("WM_DISPLAYCHANGE");
         else if (msg == 0x0219 && wParam == 0x0007) _viewModel.ScheduleDisplayRefresh("DBT_DEVNODES_CHANGED");
@@ -208,6 +217,20 @@ public partial class MainWindow : Window
         => RestoreFromTray(null);
 
     private void RestoreFromTray(Action? afterRestore)
+        => RestoreWindow("tray", afterRestore);
+
+    internal void BringToFrontFromExternalLaunch()
+    {
+        if (_exitRequested || Dispatcher.HasShutdownStarted) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(BringToFrontFromExternalLaunch, DispatcherPriority.Normal);
+            return;
+        }
+        RestoreWindow("external launch");
+    }
+
+    private void RestoreWindow(string reason, Action? afterRestore = null)
     {
         if (_exitRequested || Dispatcher.HasShutdownStarted) return;
         _ = Dispatcher.InvokeAsync(() =>
@@ -218,14 +241,26 @@ public partial class MainWindow : Window
             Show();
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             Activate();
+            try
+            {
+                var handle = new WindowInteropHelper(this).Handle;
+                if (handle != IntPtr.Zero) SetForegroundWindow(handle);
+            }
+            catch { }
             afterRestore?.Invoke();
-            _ = AppLogger.InfoAsync($"Tray restore visible={IsVisible} previousState={previousState} state={WindowState}");
+            _ = AppLogger.InfoAsync($"Window restore reason={reason} visible={IsVisible} previousState={previousState} state={WindowState}");
             _ = Dispatcher.InvokeAsync(() =>
             {
                 if (_exitRequested || !IsVisible) return;
-                if (Content is UIElement content) content.InvalidateVisual();
+                UpdateLayout();
+                if (Content is UIElement content)
+                {
+                    content.InvalidateMeasure();
+                    content.InvalidateArrange();
+                    content.InvalidateVisual();
+                }
                 InvalidateVisual();
-                _ = AppLogger.InfoAsync($"Tray restore redraw requested size={ActualWidth:0}x{ActualHeight:0}");
+                _ = AppLogger.InfoAsync($"Window restore redraw requested reason={reason} size={ActualWidth:0}x{ActualHeight:0}");
             }, DispatcherPriority.Render);
         }, DispatcherPriority.Normal);
     }
@@ -280,6 +315,7 @@ public partial class MainWindow : Window
         _transferTick.Stop();
         _displayEventSource?.RemoveHook(DisplayEventHook);
         _displayEventSource = null;
+        (System.Windows.Application.Current as App)?.NotifyMainWindowClosing();
         _tray?.Dispose();
         _tray = null;
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -430,4 +466,7 @@ public partial class MainWindow : Window
         }
         finally { _draggedMonitor = null; }
     }
+
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string message);
 }
