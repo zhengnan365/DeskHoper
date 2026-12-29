@@ -27,7 +27,7 @@ public sealed class ProfileExecutionService(IDdcCiService ddcCiService, IProject
         if (profile.ProjectionMode is { } mode && mode != ProjectionMode.Unchanged)
         {
             if (profile.Monitors.Count > 0) await WaitForDisplaySettledAsync(cancellationToken);
-            projectionResult = await projectionService.ApplyAsync(mode, cancellationToken);
+            projectionResult = await projectionService.ApplyIfNeededAsync(mode, profile.Monitors.Select(monitor => monitor.TargetId).ToArray(), cancellationToken);
         }
         _ = AppLogger.PerfAsync($"Profile switch name={profile.Name} totalMs={stopwatch.ElapsedMilliseconds}");
         return new ProfileExecutionResult(inputResults, projectionResult);
@@ -64,4 +64,11 @@ public sealed class ProfileExecutionService(IDdcCiService ddcCiService, IProject
     }
 }
 
-public sealed record ProfileExecutionResult(IReadOnlyDictionary<string, DdcOperationResult> InputResults, ProjectionResult? ProjectionResult);
+public sealed record ProfileExecutionResult(IReadOnlyDictionary<string, DdcOperationResult> InputResults, ProjectionResult? ProjectionResult)
+{
+    public bool Succeeded => InputResults.Values.All(result => result.Succeeded) && ProjectionResult?.Succeeded != false;
+    public bool HasAnySuccess => InputResults.Values.Any(result => result.Succeeded) || ProjectionResult?.Succeeded == true;
+    public string FailureDetails => string.Join("；", InputResults.Where(pair => !pair.Value.Succeeded)
+        .Select(pair => $"{pair.Key} 输入源失败（错误 {pair.Value.LastError}）")
+        .Concat(ProjectionResult?.Succeeded == false ? new[] { $"投影失败：{ProjectionResult.ErrorMessage ?? "Windows 未完成切换"}" } : []));
+}

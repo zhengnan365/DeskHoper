@@ -15,6 +15,7 @@ public sealed record MonitorDevice
     public nint PhysicalMonitorHandle { get; init; }
     public uint? CurrentInput { get; init; }
     public bool IsDdcSupported { get; init; }
+    public bool IsExternal { get; init; } = true;
     public string DdcStatus { get; init; } = "未检测";
     public int DisplayNumber { get; init; }
     public DisplayBounds? Bounds { get; init; }

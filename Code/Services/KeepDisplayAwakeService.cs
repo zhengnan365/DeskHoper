@@ -33,7 +33,7 @@ public sealed class KeepDisplayAwakeService : IDisposable
         ApplyCore();
     }
 
-    /// 电源插拔没有现成事件可用，就靠界面那边每 10 秒调一次重算，够用了。
+    /// 界面定时重算供电状态，只在实际状态变化时更新执行状态。
     public void Refresh() => ApplyCore();
 
     private void ApplyCore()

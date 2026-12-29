@@ -21,12 +21,17 @@ public partial class App : System.Windows.Application
             Environment.Exit(0);
             return;
         }
+        // 窗口长期隐藏后，部分显卡/虚拟显示驱动的硬件渲染表面无法正常恢复。
+        // 本程序以文字和表单为主，使用进程级软件绘制，同时覆盖状态弹窗等辅助窗口。
+        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         base.OnStartup(e);
         ShutdownMode = ShutdownMode.OnMainWindowClose;
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+        _ = AppLogger.InfoAsync($"Configuration directory={AppPaths.ConfigDirectory}");
         _ = AppLogger.InfoAsync($"App start runtime={Environment.Version} os={Environment.OSVersion} processArchitecture={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}");
+        _ = AppLogger.InfoAsync($"UI rendering mode={System.Windows.Media.RenderOptions.ProcessRenderMode} tier={System.Windows.Media.RenderCapability.Tier >> 16}");
     }
 
     private static void WakeExistingInstance()

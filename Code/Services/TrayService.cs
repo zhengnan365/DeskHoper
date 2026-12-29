@@ -13,7 +13,7 @@ public sealed class TrayService : IDisposable
     private readonly Icon? _ownedIcon;
     private readonly NotifyIcon _notify;
 
-    public TrayService(Action show, Action exit, Action desktop, Action laptop)
+    public TrayService(Action show, Action exit, Action desktop, Action laptop, Action? diagnostics = null)
     {
         _ownedIcon = TryLoadAppIcon();
         _notify = new NotifyIcon { Text = "DeskHoper", Icon = _ownedIcon ?? SystemIcons.Application, Visible = true };
@@ -22,10 +22,11 @@ public sealed class TrayService : IDisposable
         menu.Items.Add("切换到笔记本", null, (_, _) => laptop());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("打开主界面", null, (_, _) => show());
+        if (diagnostics is not null) menu.Items.Add("诊断与日志", null, (_, _) => diagnostics());
         menu.Items.Add("退出", null, (_, _) => exit());
         _notify.ContextMenuStrip = menu;
         // 单击也唤回，比双击好找；菜单留给右键。
-        _notify.Click += (_, _) => show();
+        _notify.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) show(); };
     }
 
     /// 取 exe 自己内嵌的图标（csproj 里设了 ApplicationIcon），省得往发布包里再塞一个 .ico。

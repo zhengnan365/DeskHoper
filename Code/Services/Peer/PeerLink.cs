@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -11,7 +11,7 @@ using MonitorSwitch.Models;
 
 namespace MonitorSwitch.Services;
 
-public enum PeerLinkState { Unpaired, WaitingForPairing, Connecting, Connected, Failed }
+public enum PeerLinkState { Unpaired, WaitingForPairing, Connecting, Connected, Disconnected, Failed }
 
 /// 两台机器之间的加密链路。TLS 负责加密，身份由“自签证书 + 挑战签名 + 指纹 pin”在应用层确认，
 /// 第一次配对靠屏幕上显示的 6 位码绑定（TOFU）。
@@ -24,13 +24,27 @@ public sealed class PeerLink : IAsyncDisposable
     private const int PairingCodeLifetimeMinutes = 5;
     private const int MaxPairingAttempts = 3;
     private const int ConnectTimeoutMs = 5000;
+    private const int WriteTimeoutMs = 5000;
     private const int MaxChunkBytes = 256 * 1024;
     private const long MaxTotalFileBytes = 512L * 1024 * 1024;
     private const int MaxFileCount = 200;
     private const int OfferTimeoutSeconds = 90;
+    private const int DiskAckTimeoutSeconds = 180;
 
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _awaitingDecision = new();
-    private FileReceiveContext? _incoming;
+    private readonly SemaphoreSlim _fileSendGate = new(1, 1);
+    private readonly SemaphoreSlim _connectionGate = new(1, 1);
+    private readonly object _sessionLock = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _awaitingCommit = new();
+    private volatile bool _reconnectPaused;
+    private string? _reconnectHost;
+    private int? _reconnectPort;
+    private int _reconnectRunning;
+    private CancellationTokenSource? _connectionAttempt;
+    private int _disconnectGeneration;
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<long>> _awaitingChunk = new();
+    // 隔离测试可模拟慢盘，不修改全局状态或实际阻塞磁盘。
+    internal Func<CancellationToken, Task>? BeforeReceiveWriteAsync { get; set; }
 
     private readonly PeerSettingsService _settingsService;
     private readonly PeerIdentity _identity;
@@ -68,13 +82,12 @@ public sealed class PeerLink : IAsyncDisposable
     public event Action<string>? SendProgress;
     /// 接收端进度，和 SendProgress 对称：等待确认没有文案，一有字节进来就报百分比，收完报总量。
     public event Action<string>? ReceiveProgress;
-    private int _receivedPercent;
     public event Action<KeyboardInput>? KeyboardReceived;
     public event Action<MouseInput>? MouseReceived;
     /// 对端请求接管输入，带它选的键鼠模式。本机决定放不放行。
-    public event Action<int>? InputArmRequested;
-    public event Action<int>? InputAcked;
-    public event Action<string>? InputRejected;
+    public event Action<int, string?>? InputArmRequested;
+    public event Action<int, string?>? InputAcked;
+    public event Action<string, string?>? InputRejected;
     public event Action? InputStopped;
     /// 对端换了键鼠卡片。选"共用本端"会把这台切到"共用远端"，反之亦然，两台就不用各点一次。
     /// 换模式本身不接管输入：真正开始屏蔽本机键盘仍要点"接管"，并且要对面回一个确认。
@@ -95,7 +108,7 @@ public sealed class PeerLink : IAsyncDisposable
         LocalName = settings.LocalName;
         Port = settings.Port;
         ApplyReceiveDirectory(settings.ReceiveDirectory);
-        _lifetime = new CancellationTokenSource();
+        _lifetime ??= new CancellationTokenSource();
         _listener = new TcpListener(IPAddress.Any, settings.Port);
         try
         {
@@ -110,9 +123,14 @@ public sealed class PeerLink : IAsyncDisposable
             await AppLogger.ErrorAsync("Peer listener failed to start", ex);
             return;
         }
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _ = AcceptLoopAsync(_lifetime.Token);
         if (settings.AutoReconnect && !string.IsNullOrWhiteSpace(settings.LastPeerHost) && settings.PinnedPeers.Count > 0)
-            _ = ReconnectLoopAsync(settings.LastPeerHost!, _lifetime.Token);
+        {
+            _reconnectHost = settings.LastPeerHost;
+            _reconnectPort = settings.LastPeerPort ?? settings.Port;
+            EnsureReconnectLoop();
+        }
         await AppLogger.InfoAsync($"Peer link listening on port {settings.Port} as {LocalName}");
     }
 
@@ -132,49 +150,96 @@ public sealed class PeerLink : IAsyncDisposable
         SetState(IsConnected ? PeerLinkState.Connected : PeerLinkState.Unpaired);
     }
 
-    public Task<bool> ConnectAsync(string host, string? code, int? port = null) => ConnectCoreAsync(host, code, rememberHost: true, port);
+    public Task<bool> ConnectAsync(string host, string? code, int? port = null)
+    {
+        _lifetime ??= new CancellationTokenSource();
+        _reconnectPaused = false;
+        return ConnectCoreAsync(host, code, rememberHost: true, port);
+    }
 
     private async Task<bool> ConnectCoreAsync(string host, string? code, bool rememberHost, int? port = null)
     {
-        if (_session is not null) { LastError = "已经有一个连接在用。"; SetState(PeerLinkState.Failed); return false; }
+        var generation = Volatile.Read(ref _disconnectGeneration);
+        if (!await _connectionGate.WaitAsync(0)) return false;
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_lifetime?.Token ?? CancellationToken.None);
+        lock (_sessionLock)
+        {
+            if (generation != _disconnectGeneration || (!rememberHost && _reconnectPaused)) { _connectionGate.Release(); return false; }
+            _connectionAttempt = attempt;
+        }
+        if (_session is not null) { lock (_sessionLock) { if (ReferenceEquals(_connectionAttempt, attempt)) _connectionAttempt = null; } _connectionGate.Release(); LastError = "已经有一个连接在用。"; SetState(PeerLinkState.Failed); return false; }
         SetState(PeerLinkState.Connecting);
         TcpClient? client = null;
         SslStream? ssl = null;
         try
         {
-            var settings = await _settingsService.LoadAsync();
+            var settings = await _settingsService.LoadAsync(attempt.Token);
             client = new TcpClient { NoDelay = true };   // .NET 默认 Nagle 开着，几十字节的键鼠帧会等上一帧 ACK 才发，手感直接变成拖拽
-            using (var timeout = new CancellationTokenSource(ConnectTimeoutMs))
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(attempt.Token))
             {
+                timeout.CancelAfter(ConnectTimeoutMs);
                 await client.ConnectAsync(host, port ?? settings.Port, timeout.Token);
                 ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false, (_, _, _, _) => true);
-                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host, EnabledSslProtocols = SslProtocols.None }, timeout.Token);
+                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = host, EnabledSslProtocols = SslProtocols.None,
+                    ClientCertificates = new X509CertificateCollection { _identity.Certificate },
+                    LocalCertificateSelectionCallback = (_, _, _, _, _) => _identity.Certificate
+                }, timeout.Token);
+                if (!ssl.IsMutuallyAuthenticated) throw new AuthenticationException("对端未提供安全双向身份绑定，请将两端升级到最新版。");
             }
-            var session = await HandshakeAsync(client, ssl, asServer: false, code);
-            if (session is null) { SetState(PeerLinkState.Failed); return false; }
+            var session = await HandshakeAsync(client, ssl, asServer: false, code, attempt.Token);
+            if (session is null) { if (!attempt.IsCancellationRequested) SetState(PeerLinkState.Failed); return false; }
             // 必须重新读一次：握手过程中 PinAsync 已经把对端指纹写进来了，用握手前的旧对象回写会把 pin 抹掉。
-            if (rememberHost) await _settingsService.SaveSettingsAsync((await _settingsService.LoadAsync()) with { LastPeerHost = host });
+            if (rememberHost)
+            {
+                _reconnectHost = host; _reconnectPort = port ?? settings.Port;
+                await _settingsService.UpdateAsync(current => current with { LastPeerHost = host, LastPeerPort = _reconnectPort }, attempt.Token);
+                EnsureReconnectLoop();
+            }
             return true;
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            if (!attempt.IsCancellationRequested)
+            {
+                LastError = ex is AuthenticationException ? $"TLS身份验证失败，请确认两端均已升级到最新版：{ex.Message}" : ex.Message;
+                SetState(PeerLinkState.Failed);
+            }
             ssl?.Dispose();
             client?.Dispose();
-            SetState(PeerLinkState.Failed);
             return false;
+        }
+        finally
+        {
+            lock (_sessionLock) { if (ReferenceEquals(_connectionAttempt, attempt)) _connectionAttempt = null; }
+            _connectionGate.Release();
         }
     }
 
-    private async Task ReconnectLoopAsync(string host, CancellationToken cancellationToken)
+    private void EnsureReconnectLoop()
+    {
+        if (_lifetime is null || Interlocked.CompareExchange(ref _reconnectRunning, 1, 0) != 0) return;
+        _ = ReconnectLoopAsync(_lifetime.Token);
+    }
+
+    private async Task ReconnectLoopAsync(CancellationToken cancellationToken)
     {
         var delay = 1000;
-        while (!cancellationToken.IsCancellationRequested && !IsConnected)
+        try
         {
-            try { await Task.Delay(delay, cancellationToken); } catch (OperationCanceledException) { return; }
-            if (await ConnectCoreAsync(host, code: null, rememberHost: false)) return;
-            delay = Math.Min(delay * 2, 30000);
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(delay, cancellationToken);
+                if (IsConnected || _reconnectPaused || string.IsNullOrWhiteSpace(_reconnectHost)) { delay = 1000; continue; }
+                var settings = await _settingsService.LoadAsync(cancellationToken);
+                if (!settings.AutoReconnect || settings.PinnedPeers.Count == 0) continue;
+                if (await ConnectCoreAsync(_reconnectHost, null, false, _reconnectPort)) delay = 1000;
+                else delay = Math.Min(delay * 2, 30000);
+            }
         }
+        catch (OperationCanceledException) { }
+        finally { Interlocked.Exchange(ref _reconnectRunning, 0); }
     }
 
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
@@ -193,32 +258,54 @@ public sealed class PeerLink : IAsyncDisposable
 
     private async Task HandleIncomingAsync(TcpClient client, CancellationToken cancellationToken)
     {
+        var generation = Volatile.Read(ref _disconnectGeneration);
+        if (!await _connectionGate.WaitAsync(0, cancellationToken)) { client.Dispose(); return; }
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lock (_sessionLock)
+        {
+            if (generation != _disconnectGeneration) { client.Dispose(); _connectionGate.Release(); return; }
+            _connectionAttempt = attempt;
+        }
         SslStream? ssl = null;
         try
         {
+            if (IsConnected) { client.Dispose(); return; }
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(attempt.Token);
+            timeout.CancelAfter(ConnectTimeoutMs);
             ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false, (_, _, _, _) => true);
-            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = _identity.Certificate, ClientCertificateRequired = false, EnabledSslProtocols = SslProtocols.None }, cancellationToken);
-            await HandshakeAsync(client, ssl, asServer: true, code: null);
+            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = _identity.Certificate, ClientCertificateRequired = true, EnabledSslProtocols = SslProtocols.None }, timeout.Token);
+            if (!ssl.IsMutuallyAuthenticated || ssl.RemoteCertificate is null) throw new AuthenticationException("对端缺少安全身份通道证书，请将两端升级到最新版。");
+            await HandshakeAsync(client, ssl, asServer: true, code: null, attempt.Token);
         }
         catch (Exception ex)
         {
-            LastError = ex.Message;
+            if (!attempt.IsCancellationRequested)
+                LastError = ex is AuthenticationException ? $"TLS身份验证失败，请确认两端均已升级到最新版：{ex.Message}" : ex.Message;
             ssl?.Dispose();
             client.Dispose();
         }
+        finally
+        {
+            lock (_sessionLock) { if (ReferenceEquals(_connectionAttempt, attempt)) _connectionAttempt = null; }
+            _connectionGate.Release();
+        }
     }
 
-    private async Task<PeerSession?> HandshakeAsync(TcpClient client, SslStream ssl, bool asServer, string? code)
+    private async Task<PeerSession?> HandshakeAsync(TcpClient client, SslStream ssl, bool asServer, string? code, CancellationToken attemptToken)
     {
-        var cancellationToken = _lifetime?.Token ?? CancellationToken.None;
+        using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(attemptToken);
+        handshakeTimeout.CancelAfter(ConnectTimeoutMs);
+        var cancellationToken = handshakeTimeout.Token;
         // 广播的名字必须来自配置；纯客户端一侧不会走 StartAsync，所以这里补一次读取。
         LocalName = (await _settingsService.LoadAsync(cancellationToken)).LocalName;
         var nonce = RandomNumberGenerator.GetBytes(32);
-        await WriteFrameAsync(ssl, FrameType.Identity, Body(new IdentityPayload(LocalName, Convert.ToBase64String(_identity.CertificateDer), Convert.ToBase64String(nonce))), cancellationToken);
+        await WriteFrameAsync(ssl, FrameType.Identity, Body(new IdentityPayload(LocalName, Convert.ToBase64String(_identity.CertificateDer), Convert.ToBase64String(nonce), 3, 1)), cancellationToken);
         X509Certificate2? peerCertificate = null;
         var peerName = "对端";
         var peerNonce = string.Empty;
         var outgoingCode = code;
+        var fileProtocol = 0;
+        var verified = false;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -231,8 +318,11 @@ public sealed class PeerLink : IAsyncDisposable
                     {
                         var payload = Read<IdentityPayload>(frame.Value.Payload);
                         if (payload is null) { await RejectAsync(ssl, client, "握手数据损坏。"); return null; }
+                        if (payload.SecurityProtocol != 1) { await RejectAsync(ssl, client, "对端安全协议过旧，请将两端升级到最新版。"); return null; }
                         peerCertificate = new X509Certificate2(Convert.FromBase64String(payload.Certificate));
+                        if (!MatchesTlsIdentity(ssl, peerCertificate.RawData)) { await RejectAsync(ssl, client, "应用身份与当前 TLS 通道证书不一致，连接已拒绝。"); return null; }
                         peerName = payload.Name;
+                        fileProtocol = payload.FileProtocol;
                         peerNonce = payload.Nonce;
                         await WriteFrameAsync(ssl, FrameType.Proof, Body(new ProofPayload(Convert.ToBase64String(_identity.Sign(Convert.FromBase64String(peerNonce))), outgoingCode)), cancellationToken);
                         outgoingCode = null;
@@ -246,7 +336,10 @@ public sealed class PeerLink : IAsyncDisposable
                         // 对端的 Proof 是对“我发出去的 nonce”签名，不是对它自己的 nonce；用错就永远验不过。
                         if (signature is null || !PeerIdentity.Verify(peerCertificate.RawData, nonce, signature))
                         { await RejectAsync(ssl, client, "对端证书私钥校验失败。"); return null; }
+                        verified = true;
                         var fingerprint = PeerIdentity.FingerprintOf(peerCertificate.RawData);
+                        if (!asServer && code is null && !(await _settingsService.LoadAsync(cancellationToken)).PinnedPeers.Any(peer => peer.Fingerprint == fingerprint))
+                        { await RejectAsync(ssl, client, "对端身份与已配对设备不符，请重新配对。"); return null; }
                         if (asServer)
                         {
                             var settings = await _settingsService.LoadAsync(cancellationToken);
@@ -265,7 +358,7 @@ public sealed class PeerLink : IAsyncDisposable
                             }
                             if (!pinned && !codeMatches) { await RejectAsync(ssl, client, "配对码不正确或已过期。"); return null; }
                             // 先 Adopt 再回 Paired：否则对端收到 Paired 时本机状态还没切过来，会短暂出现“已连接但发文本失败”。
-                            Adopt(new PeerSession(client, ssl, peerName, fingerprint));
+                            Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol), cancellationToken);
                             await WriteFrameAsync(ssl, FrameType.Paired, EmptyBody, cancellationToken);
                             return _session;
                         }
@@ -274,14 +367,15 @@ public sealed class PeerLink : IAsyncDisposable
                     }
                     case FrameType.Paired:
                     {
-                        if (peerCertificate is null) continue;
+                        if (peerCertificate is null || !verified) throw new InvalidDataException("对端尚未完成身份校验。");
                         var fingerprint = PeerIdentity.FingerprintOf(peerCertificate.RawData);
                         await _settingsService.PinAsync(fingerprint, peerName, cancellationToken);
-                        Adopt(new PeerSession(client, ssl, peerName, fingerprint));
+                        Adopt(new PeerSession(client, ssl, peerName, fingerprint, fileProtocol), cancellationToken);
                         return _session;
                     }
                     case FrameType.Rejected:
                     {
+                        _reconnectPaused = true;
                         LastError = Read<RejectPayload>(frame.Value.Payload)?.Reason ?? "对端拒绝了配对。";
                         Close(ssl, client);
                         SetState(PeerLinkState.Failed);
@@ -293,7 +387,8 @@ public sealed class PeerLink : IAsyncDisposable
                 }
             }
         }
-        catch (Exception ex) { LastError = ex.Message; }
+        catch (Exception ex) { if (!attemptToken.IsCancellationRequested) LastError = ex.Message; }
+        finally { peerCertificate?.Dispose(); }
         Close(ssl, client);
         return null;
     }
@@ -305,8 +400,9 @@ public sealed class PeerLink : IAsyncDisposable
         {
             // 必须先 flush + ShutdownAsync：直接 dispose 会把拒绝帧留在 TLS 缓冲区里，对端只能看到一个突然断开。
             await WriteFrameAsync(ssl, FrameType.Rejected, Body(new RejectPayload(reason)), CancellationToken.None);
-            await ssl.FlushAsync(CancellationToken.None);
-            await ssl.ShutdownAsync();
+            using var timeout = new CancellationTokenSource(WriteTimeoutMs);
+            await ssl.FlushAsync(timeout.Token);
+            await ssl.ShutdownAsync().WaitAsync(timeout.Token);
         } catch { }
         Close(ssl, client);
         SetState(PeerLinkState.Failed);
@@ -319,15 +415,22 @@ public sealed class PeerLink : IAsyncDisposable
         try { client.Dispose(); } catch { }
     }
 
-    private void Adopt(PeerSession session)
+    internal static bool MatchesTlsIdentity(SslStream stream, byte[] applicationCertificate) =>
+        stream.IsMutuallyAuthenticated && stream.RemoteCertificate is { } remote && remote.GetRawCertData().AsSpan().SequenceEqual(applicationCertificate);
+
+    private void Adopt(PeerSession session, CancellationToken cancellationToken)
     {
-        var previous = _session;
-        if (previous is not null && !ReferenceEquals(previous, session)) previous.Close();
-        _session = session;
-        RemoteName = session.PeerName;
-        RemoteFingerprint = session.PeerFingerprint;
-        LastError = null;
-        SetState(PeerLinkState.Connected);
+        lock (_sessionLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_session is not null) throw new InvalidOperationException("已经有一个连接在用。");
+            _session = session;
+            _reconnectPaused = false;
+            RemoteName = session.PeerName;
+            RemoteFingerprint = session.PeerFingerprint;
+            LastError = null;
+            SetState(PeerLinkState.Connected);
+        }
         _ = ReadLoopAsync(session);
         _ = HeartbeatLoopAsync(session);
         _ = AppLogger.InfoAsync($"Peer connected: {session.PeerName} ({session.PeerFingerprint[..Math.Min(8, session.PeerFingerprint.Length)]})");
@@ -355,42 +458,45 @@ public sealed class PeerLink : IAsyncDisposable
                         }
                         break;
                     case FrameType.Rejected:
+                        _reconnectPaused = true;
                         LastError = Read<RejectPayload>(frame.Value.Payload)?.Reason ?? "对端关闭了连接。";
                         return;
                     case FrameType.FileHeader:
-                        if (Read<FileOfferPayload>(frame.Value.Payload) is { } offer) _ = HandleFileOfferAsync(session, offer);
-                        break;
-                    case FrameType.FileChunk:
-                        if (_incoming is not { } receiving) break;
-                        receiving.Write(frame.Value.Payload);
-                        // 读循环在后台线程，界面接的是简单属性，WPF 会自己切回 UI 线程。
-                        if (receiving.Percent != _receivedPercent)
+                        if (Read<FileOfferPayload>(frame.Value.Payload) is { } offer)
                         {
-                            _receivedPercent = receiving.Percent;
-                            ReceiveProgress?.Invoke($"接收中 {_receivedPercent}%");
+                            if (session.FileProtocol < 3) { LastError = "文件传输需要对端升级到新版。"; await WriteFrameAsync(session.Stream, FrameType.FileDone, Body(new FileDecisionPayload(offer.TransferId, false)), session.CancellationToken); break; }
+                            if (Interlocked.CompareExchange(ref session.OfferPending, 1, 0) != 0) throw new InvalidDataException("文件传输重叠。");
+                            _ = Task.Run(() => HandleFileOfferAsync(session, offer));
                         }
                         break;
+                    case FrameType.FileChunk:
+                        if (session.Incoming is not { } receiving) throw new InvalidDataException("没有已接受的文件传输。");
+                        receiving.EnqueueChunk(frame.Value.Payload);
+                        break;
                     case FrameType.FileEnd:
-                        if (_incoming is not { } incoming) break;
-                        var paths = incoming.Complete();
-                        var receivedBytes = incoming.ReceivedBytes;
-                        incoming.Dispose();
-                        _incoming = null;
-                        ReceiveProgress?.Invoke($"已接收 {paths.Count} 个文件 · {receivedBytes / 1024.0 / 1024.0:0.##} MB");
-                        FilesReceived?.Invoke(paths);
+                        if (session.Incoming is not { } incoming || Read<FileEndPayload>(frame.Value.Payload)?.TransferId != session.TransferId)
+                            throw new InvalidDataException("文件结束标识不匹配。");
+                        incoming.EnqueueEnd();
+                        break;
+                    case FrameType.FileChunkAck:
+                        if (Read<FileChunkAckPayload>(frame.Value.Payload) is { } chunkAck && _awaitingChunk.TryRemove(chunkAck.TransferId, out var chunkWaiter))
+                            chunkWaiter.TrySetResult(chunkAck.ReceivedBytes);
+                        break;
+                    case FrameType.FileCommitted:
+                        if (Read<FileDecisionPayload>(frame.Value.Payload) is { } commit && _awaitingCommit.TryRemove(commit.TransferId, out var completion)) completion.TrySetResult(commit.Accepted);
                         break;
                     case FrameType.FileDone:
                         if (Read<FileDecisionPayload>(frame.Value.Payload) is { } verdict && _awaitingDecision.TryRemove(verdict.TransferId, out var pending))
                             pending.TrySetResult(verdict.Accepted);
                         break;
                     case FrameType.InputArm:
-                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } arm) InputArmRequested?.Invoke(arm.Mode);
+                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } arm) InputArmRequested?.Invoke(arm.Mode, arm.RequestId);
                         break;
                     case FrameType.InputAck:
-                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } acked) InputAcked?.Invoke(acked.Mode);
+                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } acked) InputAcked?.Invoke(acked.Mode, acked.RequestId);
                         break;
                     case FrameType.InputReject:
-                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } rejected) InputRejected?.Invoke(rejected.Reason ?? "对端没有放行输入接管。");
+                        if (Read<InputSignalPayload>(frame.Value.Payload) is { } rejected) InputRejected?.Invoke(rejected.Reason ?? "对端没有放行输入接管。", rejected.RequestId);
                         break;
                     case FrameType.InputMode:
                         if (Read<InputSignalPayload>(frame.Value.Payload) is { } switched) InputModeChanged?.Invoke(switched.Mode);
@@ -410,7 +516,7 @@ public sealed class PeerLink : IAsyncDisposable
                 }
             }
         }
-        catch { }
+        catch (Exception ex) { if (ReferenceEquals(_session, session)) LastError = ex.Message; }
         finally { RetireIfCurrent(session); }
     }
 
@@ -433,22 +539,25 @@ public sealed class PeerLink : IAsyncDisposable
     private void RetireIfCurrent(PeerSession session)
     {
         session.Close();
-        _incoming?.Dispose();
-        _incoming = null;
-        // 链路一断必须马上停止接收注入，否则控制端那边看起来还在"接管"，本机却已经没人管了。
-        if (AcceptingInput) { AcceptingInput = false; InputStopped?.Invoke(); }
-        if (!ReferenceEquals(_session, session)) return;
-        _session = null;
-        RemoteName = null;
-        RemoteFingerprint = null;
-        SetState(PeerLinkState.Unpaired);
+        lock (session.ReceiveLock) { session.Incoming?.Stop(); session.Incoming = null; }
+        lock (_sessionLock)
+        {
+            if (!ReferenceEquals(_session, session)) return;
+            _session = null;
+            foreach (var pending in _awaitingDecision.Values) pending.TrySetResult(false);
+            foreach (var pending in _awaitingCommit.Values) pending.TrySetResult(false);
+            foreach (var pending in _awaitingChunk.Values) pending.TrySetCanceled(session.CancellationToken);
+            if (AcceptingInput) { AcceptingInput = false; InputStopped?.Invoke(); }
+            RemoteName = null; RemoteFingerprint = null;
+            SetState(PeerLinkState.Disconnected);
+        }
     }
 
     public Task<bool> SendKeyboardAsync(KeyboardInput input) => SendInputFrameAsync(FrameType.Keyboard, InputPayload.Write(input));
     public Task<bool> SendMouseAsync(MouseInput input) => SendInputFrameAsync(FrameType.Mouse, InputPayload.Write(input));
-    public Task<bool> SendInputArmAsync(int mode) => SendAsync(FrameType.InputArm, Body(new InputSignalPayload(mode, null)));
-    public Task<bool> SendInputAckAsync(int mode) => SendAsync(FrameType.InputAck, Body(new InputSignalPayload(mode, null)));
-    public Task<bool> SendInputRejectAsync(string reason) => SendAsync(FrameType.InputReject, Body(new InputSignalPayload(0, reason)));
+    public Task<bool> SendInputArmAsync(int mode, string? requestId = null) => SendAsync(FrameType.InputArm, Body(new InputSignalPayload(mode, null, requestId)));
+    public Task<bool> SendInputAckAsync(int mode, string? requestId = null) => SendAsync(FrameType.InputAck, Body(new InputSignalPayload(mode, null, requestId)));
+    public Task<bool> SendInputRejectAsync(string reason, string? requestId = null) => SendAsync(FrameType.InputReject, Body(new InputSignalPayload(0, reason, requestId)));
     public Task<bool> SendInputModeAsync(int mode) => SendAsync(FrameType.InputMode, Body(new InputSignalPayload(mode, null)));
     public Task<bool> SendInputStopAsync() => SendAsync(FrameType.InputStop, EmptyBody);
 
@@ -482,87 +591,140 @@ public sealed class PeerLink : IAsyncDisposable
 
     public async Task<bool> SendFilesAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
     {
-        var session = _session;
-        if (session is null) return false;
-        var files = paths.Where(File.Exists).ToList();
-        if (files.Count == 0) return false;
-        if (files.Count > MaxFileCount) { LastError = $"一次最多发送 {MaxFileCount} 个文件。"; return false; }
-        var sizes = files.Select(path => new FileInfo(path).Length).ToList();
-        var total = sizes.Sum();
-        if (total <= 0) return false;
-        if (total > MaxTotalFileBytes) { LastError = $"文件总量 {total / 1024 / 1024} MB 超过 512 MB 上限，没有发送。"; return false; }
-
+        await _fileSendGate.WaitAsync(cancellationToken);
+        var sources = new List<FileStream>();
         var transferId = Guid.NewGuid().ToString("N");
-        var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _awaitingDecision[transferId] = decision;
+        PeerSession? session = null;
+        var started = false;
         try
         {
-            var offer = new FileOfferPayload(transferId, files.Select((path, index) => new FileOfferItemPayload(Path.GetFileName(path), sizes[index])).ToList());
-            await WriteFrameAsync(session.Stream, FrameType.FileHeader, Body(offer), session.CancellationToken);
+            session = _session;
+            if (session is null) return false;
+            if (session.FileProtocol < 3) { LastError = "文件传输需要另一端升级到新版（支持完整性确认）。"; return false; }
+            if (paths.Count == 0 || paths.Count > MaxFileCount) throw new InvalidDataException($"一次须发送 1–{MaxFileCount} 个文件。");
+            // 在发出声明之前锁定所有源文件，禁止后续写入和删除导致边界变化。
+            foreach (var path in paths) sources.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+            var sizes = sources.Select(source => source.Length).ToList();
+            var total = sizes.Aggregate(0L, (sum, size) => checked(sum + size));
+            if (total > MaxTotalFileBytes) throw new InvalidDataException("文件总量超过 512 MB 上限。");
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.CancellationToken);
+            var token = linked.Token;
+            var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _awaitingDecision[transferId] = decision; _awaitingCommit[transferId] = completion;
+            var offer = new FileOfferPayload(transferId, paths.Select((path, i) => new FileOfferItemPayload(Path.GetFileName(path), sizes[i])).ToList());
+            started = true;
+            await WriteFrameAsync(session.Stream, FrameType.FileHeader, Body(offer), token);
             SendProgress?.Invoke("等待对端接收…");
-            // 先等对端点头再传字节：没同意就不该往对方硬盘里写任何东西。
-            var finished = await Task.WhenAny(decision.Task, Task.Delay(TimeSpan.FromSeconds(OfferTimeoutSeconds), cancellationToken));
-            await AppLogger.InfoAsync($"File offer decision wait finished: gotDecision={finished == decision.Task} accepted={(finished == decision.Task ? decision.Task.Result : false)}");
-            if (finished != decision.Task) { LastError = $"等对端确认超过 {OfferTimeoutSeconds} 秒，没有发送。"; return false; }
-            if (!decision.Task.Result) { LastError = "对端拒绝了这些文件。"; return false; }
-            var done = 0L;
-            var lastReported = -1;
+            if (!await decision.Task.WaitAsync(TimeSpan.FromSeconds(OfferTimeoutSeconds), token)) { LastError = "对端拒绝了这些文件。"; started = false; return false; }
+            long done = 0;
+            var buffer = new byte[MaxChunkBytes];
             SendProgress?.Invoke("发送中 0%");
-            foreach (var path in files)
+            for (var i = 0; i < sources.Count; i++)
             {
-                await using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                var buffer = new byte[MaxChunkBytes];
-                int read;
-                while ((read = await source.ReadAsync(buffer, session.CancellationToken)) > 0)
+                long remaining = sizes[i];
+                while (remaining > 0)
                 {
-                    await WriteFrameAsync(session.Stream, FrameType.FileChunk, read == buffer.Length ? buffer : buffer[..read], session.CancellationToken);
-                    done += read;
-                    var percent = (int)(done * 100 / total);
-                    if (percent == lastReported) continue;
-                    lastReported = percent;
-                    SendProgress?.Invoke($"发送中 {percent}%");
+                    var read = await sources[i].ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), token);
+                    if (read == 0) throw new IOException("发送源文件大小发生变化。");
+                    var chunkAck = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _awaitingChunk[transferId] = chunkAck;
+                    await WriteFrameAsync(session.Stream, FrameType.FileChunk, buffer[..read], token);
+                    var acknowledged = await chunkAck.Task.WaitAsync(TimeSpan.FromSeconds(DiskAckTimeoutSeconds), token);
+                    if (acknowledged != done + read) throw new InvalidDataException("对端文件块确认长度不匹配。");
+                    remaining -= read; done += read;
+                    SendProgress?.Invoke($"发送中 {(total == 0 ? 100 : done * 100 / total)}%");
                 }
+                if (sources[i].Length != sizes[i]) throw new IOException("发送源文件大小发生变化。");
             }
-            await WriteFrameAsync(session.Stream, FrameType.FileEnd, Body(new FileEndPayload(transferId)), session.CancellationToken);
-            await AppLogger.InfoAsync($"Sent {files.Count} files, {total / 1024} KB");
+            if (total == 0) SendProgress?.Invoke("发送中 100%");
+            await WriteFrameAsync(session.Stream, FrameType.FileEnd, Body(new FileEndPayload(transferId)), token);
+            if (!await completion.Task.WaitAsync(TimeSpan.FromSeconds(DiskAckTimeoutSeconds), token)) throw new IOException("对端未确认完整落盘。");
+            started = false;
             return true;
         }
-        catch (Exception ex) { LastError = ex.Message; return false; }
-        finally { _awaitingDecision.TryRemove(transferId, out _); }
+        catch (Exception ex) { LastError = ex.Message; if (started) session?.Close(); return false; }
+        finally
+        {
+            foreach (var source in sources) source.Dispose();
+            _awaitingDecision.TryRemove(transferId, out _); _awaitingCommit.TryRemove(transferId, out _); _awaitingChunk.TryRemove(transferId, out _);
+            _fileSendGate.Release();
+        }
     }
 
     private async Task HandleFileOfferAsync(PeerSession session, FileOfferPayload offer)
     {
-        var files = offer.Files.Select(item => new FileOfferFile(FileNameSafety.Sanitize(item.Name), item.Size)).ToList();
         var accepted = false;
         try
         {
-            var total = files.Sum(file => file.Size);
-            if (files.Count > 0 && files.Count <= MaxFileCount && total > 0 && total <= MaxTotalFileBytes && OfferHandler is { } handler)
+            if (string.IsNullOrWhiteSpace(offer.TransferId) || offer.Files is null || offer.Files.Count == 0 || offer.Files.Count > MaxFileCount || offer.Files.Any(f => f.Size < 0)) throw new InvalidDataException("文件声明无效。");
+            var files = offer.Files.Select(item => new FileOfferFile(FileNameSafety.Sanitize(item.Name), item.Size)).ToList();
+            var fileOffer = new FileOffer(files);
+            if (fileOffer.TotalBytes <= MaxTotalFileBytes && OfferHandler is { } handler)
+                accepted = await handler(fileOffer).WaitAsync(TimeSpan.FromSeconds(OfferTimeoutSeconds), session.CancellationToken);
+            if (accepted)
             {
-                await AppLogger.InfoAsync($"File offer asking UI: {files.Count} files, {total / 1024} KB");
-                accepted = await handler(new FileOffer(files));
-                await AppLogger.InfoAsync($"File offer answered: accepted={accepted}");
+                var context = new FileReceiveContext(fileOffer, ReceiveDirectory);
+                var assigned = false;
+                try
+                {
+                    lock (session.ReceiveLock)
+                    {
+                        session.CancellationToken.ThrowIfCancellationRequested();
+                        if (!ReferenceEquals(_session, session)) return;
+                        var lastPercent = -1;
+                        session.TransferId = offer.TransferId;
+                        session.Incoming = new IncomingFileTransfer(context, session.CancellationToken, BeforeReceiveWriteAsync,
+                            async (bytes, percent) =>
+                            {
+                                if (ReferenceEquals(_session, session) && percent != lastPercent)
+                                {
+                                    lastPercent = percent;
+                                    ReceiveProgress?.Invoke($"接收中 {percent}%");
+                                }
+                                await WriteFrameAsync(session.Stream, FrameType.FileChunkAck, Body(new FileChunkAckPayload(offer.TransferId, bytes)), session.CancellationToken);
+                            },
+                            async (paths, bytes) =>
+                            {
+                                lock (session.ReceiveLock)
+                                {
+                                    session.CancellationToken.ThrowIfCancellationRequested();
+                                    session.Incoming = null;
+                                    Interlocked.Exchange(ref session.OfferPending, 0);
+                                }
+                                await WriteFrameAsync(session.Stream, FrameType.FileCommitted, Body(new FileDecisionPayload(offer.TransferId, true)), session.CancellationToken);
+                                ReceiveProgress?.Invoke($"已接收 {paths.Count} 个文件 · {bytes / 1024.0 / 1024.0:0.##} MB");
+                                FilesReceived?.Invoke(paths);
+                            },
+                            ex => { if (ReferenceEquals(_session, session)) LastError = ex.Message; session.Close(); });
+                        assigned = true;
+                    }
+                }
+                finally { if (!assigned) context.Dispose(); }
             }
+            if (!accepted) Interlocked.Exchange(ref session.OfferPending, 0);
+            await WriteFrameAsync(session.Stream, FrameType.FileDone, Body(new FileDecisionPayload(offer.TransferId, accepted)), session.CancellationToken);
         }
-        catch (Exception ex) { await AppLogger.ErrorAsync("处理文件接收请求失败", ex); }
-        if (accepted)
-        {
-            _receivedPercent = 0;
-            _incoming = new FileReceiveContext(new FileOffer(files), ReceiveDirectory);
-        }
-        await WriteFrameAsync(session.Stream, FrameType.FileDone, Body(new FileDecisionPayload(offer.TransferId, accepted)), session.CancellationToken);
-        await AppLogger.InfoAsync($"File offer decision sent to peer: accepted={accepted}");
+        catch (Exception ex) { if (ReferenceEquals(_session, session) && !session.CancellationToken.IsCancellationRequested) LastError = ex.Message; session.Close(); }
+        finally { if (!accepted) Interlocked.Exchange(ref session.OfferPending, 0); }
     }
 
     public async Task DisconnectAsync()
     {
-        var session = Interlocked.Exchange(ref _session, null);
+        PeerSession? session;
+        lock (_sessionLock)
+        {
+            _reconnectPaused = true;
+            _disconnectGeneration++;
+            _connectionAttempt?.Cancel();
+            session = _session;
+        }
         if (session is not null)
         {
             try { await WriteFrameAsync(session.Stream, FrameType.Rejected, Body(new RejectPayload("本机主动断开。")), CancellationToken.None); } catch { }
-            session.Close();
+            RetireIfCurrent(session);
         }
+        if (AcceptingInput) { AcceptingInput = false; InputStopped?.Invoke(); }
         RemoteName = null;
         RemoteFingerprint = null;
         SetState(PeerLinkState.Unpaired);
@@ -570,9 +732,26 @@ public sealed class PeerLink : IAsyncDisposable
 
     private async Task WriteFrameAsync(Stream stream, FrameType type, byte[] body, CancellationToken cancellationToken)
     {
-        await _sendGate.WaitAsync(cancellationToken);
-        try { await FrameCodec.WriteAsync(stream, type, body, cancellationToken); }
-        finally { _sendGate.Release(); }
+        // 排队和实际写入共用同一个预算，堵塞的数据帧不能让心跳和交回永久等待。
+        // 捕获流所属会话；超时时只退休这个会话，不能误伤已经重连的新会话。
+        var target = _session;
+        if (target is not null && !ReferenceEquals(target.Stream, stream)) target = null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime?.Token ?? CancellationToken.None);
+        timeout.CancelAfter(WriteTimeoutMs);
+        var entered = false;
+        try
+        {
+            await _sendGate.WaitAsync(timeout.Token);
+            entered = true;
+            await FrameCodec.WriteAsync(stream, type, body, timeout.Token);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            if (target is not null) RetireIfCurrent(target);
+            else { try { stream.Dispose(); } catch { } }
+            throw;
+        }
+        finally { if (entered) _sendGate.Release(); }
     }
 
     private static byte[] Body<T>(T payload) => JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
@@ -591,32 +770,39 @@ public sealed class PeerLink : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _lifetime?.Cancel();
-        _session?.Close();
+        if (_session is { } session) RetireIfCurrent(session);
         try { _listener?.Stop(); } catch { }
         _identity.Dispose();
         await Task.CompletedTask;
     }
 
-    private sealed record IdentityPayload(string Name, string Certificate, string Nonce);
+    private sealed record IdentityPayload(string Name, string Certificate, string Nonce, int FileProtocol = 0, int SecurityProtocol = 0);
     private sealed record ProofPayload(string Signature, string? Code);
     private sealed record RejectPayload(string Reason);
     private sealed record TextPayload(string Text);
-    private sealed record InputSignalPayload(int Mode, string? Reason);
+    private sealed record InputSignalPayload(int Mode, string? Reason, string? RequestId = null);
+    private sealed record FileChunkAckPayload(string TransferId, long ReceivedBytes);
 
     private sealed class PeerSession
     {
         private readonly CancellationTokenSource _lifetime = new();
         private int _closed;
 
-        public PeerSession(TcpClient client, SslStream stream, string peerName, string peerFingerprint)
+        public PeerSession(TcpClient client, SslStream stream, string peerName, string peerFingerprint, int fileProtocol)
         {
             Client = client;
             Stream = stream;
+            FileProtocol = fileProtocol;
             PeerName = peerName;
             PeerFingerprint = peerFingerprint;
             LastSeenAt = DateTimeOffset.UtcNow;
         }
 
+        public int FileProtocol { get; }
+        public readonly object ReceiveLock = new();
+        public int OfferPending;
+        public IncomingFileTransfer? Incoming;
+        public string? TransferId;
         public TcpClient Client { get; }
         public SslStream Stream { get; }
         public string PeerName { get; }

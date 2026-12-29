@@ -10,6 +10,9 @@ public sealed class SwitchProfile
 
 public sealed class SwitchProfileMonitor
 {
+    public string? DisplayName { get; init; }
+    public int? DisplayNumber { get; init; }
+    public string? Model { get; init; }
     public string? MonitorId { get; init; }
     public string? StableId { get; init; }
     public uint Input { get; init; }

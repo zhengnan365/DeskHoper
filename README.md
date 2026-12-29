@@ -4,7 +4,7 @@
 
 不需要装服务端，不需要账号。两台机器各跑一个 exe，在同一个局域网里就能用。
 
-![平台](https://img.shields.io/badge/平台-Windows%2010%20%2F%2011-0078D4) ![运行时](https://img.shields.io/badge/.NET%208-Self--Contained-512BD4) ![许可](https://img.shields.io/badge/许可-MIT-green) [![最新下载](https://img.shields.io/badge/下载-v2.2.4-orange)](https://github.com/zhengnan365/DeskHoper/releases/latest)
+![平台](https://img.shields.io/badge/平台-Windows%2010%20%2F%2011-0078D4) ![运行时](https://img.shields.io/badge/.NET%208-Self--Contained-512BD4) ![许可](https://img.shields.io/badge/许可-MIT-green) [![最新下载](https://img.shields.io/badge/下载-最新版本-orange)](https://github.com/zhengnan365/DeskHoper/releases/latest)
 
 <img src="docs/images/screen-switch.png" alt="屏幕切换主界面" width="460">
 
@@ -45,30 +45,30 @@
 
 ## 下载与启动
 
-[Releases](https://github.com/zhengnan365/DeskHoper/releases/latest) 每个版本发两个包，功能完全一样，区别只在要不要自带 .NET 运行时：
+发布包从[Releases](https://github.com/zhengnan365/DeskHoper/releases/latest)下载。2.3提供两个Windows x64包，功能相同：
 
-| 包 | 大小 | 前置要求 | 什么时候用 |
-| --- | --- | --- | --- |
-| `DeskHoper-vX.Y.Z-win-x64-slim.zip` | 约 0.35 MB，解压就一个 exe | 机器上要有 .NET 8 **桌面**运行时（x64） | 默认推荐 |
-| `DeskHoper-vX.Y.Z-win-x64.zip` | 58.3 MB，exe 139 MB | 什么都不用装 | 目标机不方便装运行时的兜底 |
+| 包 | 压缩包大小 | 前置要求 |
+| --- | --- | --- |
+| `DeskHoper-v2.3-win-x64-slim.zip` | 约0.39 MB | .NET 8桌面运行时（x64） |
+| `DeskHoper-v2.3-win-x64.zip` | 约60.33 MB | 自带运行时 |
 
-1. **先确认有没有运行时**：打开 `C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App`，里面有 `8.` 开头的文件夹就行。这个目录不存在就只有两个选择：装一个运行时，或者直接用大版本包。**只有 8.x 顶用**——程序按 .NET 8 编译，`runtimeconfig.json` 里没开 `rollForward`（默认只在同大版本内滚动），机器上只装了 .NET 9/10 的桌面运行时仍然算缺。
-2. **slim 包**解压后双击 `DeskHoper.exe`。真缺运行时的话，双击不会崩溃，而是弹一个系统提示 `You must install .NET to run this application.`，里面有 `Download it now` 按钮和 `aka.ms` 下载链接，装完再双击就好——这个弹窗是 .NET 自己的装机提示，不是程序报错。
-3. **大版本包必须整个文件夹解压出来**，不要只拷 `DeskHoper.exe`——旁边有 5 个 WPF 原生 dll 要一起带上。**第一次双击会比以后慢很多**：实测同一份从浏览器下载的包，首次从启动到首屏就绪约 23 秒，第二次只要 2.2 秒。这 20 秒花在 Windows 首次读取并扫描这个 139 MB 的单文件 exe 上（包体不会解压到临时目录），不是程序卡住，别连点：单实例逻辑会把已经开着的窗口唤回，不会开出第二个。
-4. 首次监听网络时 Windows 会弹防火墙授权，**两台机器都要勾选「专用网络」**，否则局域网发现列表是空的、手填 IP 也连不上。
+1. 精简包适合已经安装.NET 8桌面运行时的电脑；仅安装.NET 9/10或普通.NET运行时不能替代它。缺少运行时时，启动程序会出现.NET安装提示。
+2. 自带运行时包需要解压整个目录，保留exe旁的原生DLL后再运行。
+3. 两台电脑都升级至2.3，更新时保留原程序旁的`DeskHoper-config`目录。
+4. 首次使用网络共享时，按Windows提示允许专用网络访问；两台电脑都需要放行。
 
-程序没有安装步骤，不写注册表，不开机自启，没有后台服务。关掉程序 = 所有共享能力立即停止。两个包的启动速度差不多：本机交替实测，从双击到三台显示器全部读出来，slim 1.0–1.1 秒、大版本 1.1–1.2 秒（各 2 轮，差距在噪声里）；大版本不一样的只有从浏览器下载后那**第一次**的二十多秒。所以选哪个只看要不要装运行时、下载多大。
+程序无需安装，不创建后台服务。退出程序后，剪贴板、文件和键鼠共享立即停止。
 
 ## 界面与功能
 
-顶部三个菜单，三页共用同一个固定尺寸（516 × 708）的窗口，切页时高度不会跳。
+顶部三个菜单，默认窗口为560 × 720，固定大小，可最小化；屏幕可用高度不足时自动缩短，并保留内容滚动。当前配置显示在标题右侧，点击查看状态和异常详情，不会挤动页面。
 
 ### 屏幕切换
 
-- **快速切换**：两张卡片对应两套接线（台式机 / 笔记本），点一下按每台显示器分别切到该卡片记录的输入源，当前生效的那张有蓝框和绿点。
+- **快速切换**：两张卡片对应两套接线（台式机 / 笔记本），点一下按每台显示器分别切到该卡片记录的输入源，当前生效的那张以蓝框标识。
 - **投影模式**：仅电脑屏幕 / 复制 / 扩展 / 仅第二屏幕。
 - **显示器控制**：逐台读取当前输入源，可单独切 DP / Type-C / HDMI。接线换了就点「学习输入源」重新认一遍；「标识」让屏幕闪编号，方便对上是哪一台；「保持不息屏」阻止系统自动关闭显示器——Type-C 接的显示器息屏后往往要先切到 DP/HDMI 才认得回来，开着它就不会走到那一步。笔记本用电池时自动不生效，免得白白耗电。
-- 显示器名字双击可改；卡片名字双击进入「编辑输入源和投影模式」。
+- 显示器通过DDC状态旁的「改名」按钮重命名；快捷卡片点击「编辑」修改输入源和投影模式。
 
 ### 文件共享
 
@@ -101,7 +101,7 @@
 1. 两台都打开 DeskHoper，停在**文件共享**页（局域网发现只在停着的时候收发广播）。
 2. 一台点「生成配对码」，屏幕显示 6 位数字，5 分钟内有效。
 3. 另一台在「我连接对方」里点它——同网段会自动出现在列表里，点一下就填好地址；也可以手填名称或 IP，然后输配对码。
-4. 连上后配对这块自动收起，需要重新配对时断开即可。
+4. 连上后配对区自动收起为「管理连接」，可点击展开；断开后会重新展开。
 
 ## 快捷键
 
@@ -134,7 +134,7 @@
 
 ## 配置文件
 
-配置保存在 exe 旁边的 `DeskHoper-config` 目录，由程序首次运行时创建：
+从2.3.2起，配置固定保存在当前 Windows 用户的 `%LOCALAPPDATA%\DeskHoper\DeskHoper-config` 目录。首次启动时自动复制当前 exe 旁的旧配置；以后更换或升级程序目录继续使用同一份配置，不会反复导入旧版本。旧配置原文件保留：
 
 | 文件 / 目录 | 内容 |
 | --- | --- |
@@ -161,7 +161,7 @@
 | 键鼠转发失效 | 被控端弹了 UAC 提权窗，或目标窗口以管理员身份运行——普通权限进程注入不进去，页面上会显示错误 |
 | 传文件报上限 | 单次 200 个文件、总量 512 MB，超了不会开始发送 |
 
-排查优先看 `DeskHoper-config/logs/` 里当天的日志，收发、配对、DDC 读写结果都会记录。
+可从托盘右键菜单打开「诊断与日志」，或查看 `%LOCALAPPDATA%\DeskHoper\DeskHoper-config\logs\` 里当天的日志，收发、配对、DDC 读写结果都会记录。
 
 ## 已知限制
 
@@ -192,9 +192,9 @@ dotnet publish DeskHoper.csproj -c Release -r win-x64 --self-contained true -p:P
 dotnet publish DeskHoper.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish\slim-vX.Y.Z-win-x64
 ```
 
-第一条 publish 是大版本包；第二条只改 `--self-contained false`，出来的单个 exe 约 1.3 MB（打包后 0.35 MB），里面只有程序自己的代码，WPF 和运行时从机器的 `Microsoft.WindowsDesktop.App` 取。两种包共用同一份代码，发布时只是多一个 publish 目录，不打第二个 tag。
+第一条 publish 是大版本包；第二条只改 `--self-contained false`，生成框架依赖的单个exe，里面只有程序自己的代码，WPF 和运行时从机器的 `Microsoft.WindowsDesktop.App` 取。两种包共用同一份代码，发布时只是多一个 publish 目录，不打第二个 tag。
 
-大版本的发布结果是 `DeskHoper.exe` + 5 个 WPF 原生 dll，**整个文件夹一起拷走**（原生 dll 留在 exe 旁边，运行时不再往临时目录解压）；slim 包只打那一个 exe，`.pdb` 两种都不带。多语言资源只保留 `zh-Hans`（写在 csproj 的 `<SatelliteResourceLanguages>` 里，不用命令行重复指定），省 14 MB。配置目录 `DeskHoper-config` 由程序首次运行时在 exe 旁边创建，不要打进发布包。
+大版本的发布结果是 `DeskHoper.exe` + 5 个 WPF 原生 dll，**整个文件夹一起拷走**（原生 dll 留在 exe 旁边，运行时不再往临时目录解压）；slim 包只打那一个 exe，`.pdb` 两种都不带。多语言资源只保留 `zh-Hans`（写在 csproj 的 `<SatelliteResourceLanguages>` 里，不用命令行重复指定），省 14 MB。配置目录由程序首次运行时在 `%LOCALAPPDATA%\DeskHoper\DeskHoper-config` 创建，不要打进发布包。
 
 ## 测试
 
@@ -204,21 +204,38 @@ dotnet publish DeskHoper.csproj -c Release -r win-x64 --self-contained false -p:
 dotnet run --project DeskHoper.Tests/DeskHoper.Tests.csproj -c Debug
 ```
 
-9 组契约测试：投影模式、逐台 Profile、显示器偏好与输入源学习、切换按钮编辑、配对与加密链路、文件传输与接收路径安全、键鼠转发闸门、只走物理网卡的地址选择、显示器常亮的电源状态判断。
+15 组测试：配置模板与离线编辑，以及配置并发与持久化、键鼠归属与剪贴板异步重试、显示操作失败状态、网络传输及重连可靠性，以及显示连接自动刷新、投影模式、逐台 Profile、显示器偏好与输入源学习、切换按钮编辑、配对与加密链路、文件传输与接收路径安全、键鼠转发闸门、只走物理网卡的地址选择、显示器常亮的电源状态判断。
 
 ## 版本历史
 
 发布记录见 [Releases](https://github.com/zhengnan365/DeskHoper/releases)。版本号写在 `DeskHoper.csproj` 的 `<Version>`，每个发布打同名 git tag，程序标题右侧会把当前版本号显示出来，方便确认自己跑的是哪一版。
 
+### v2.3.1
+
+- 针对从托盘唤回后窗口内部变黑的问题，使用软件绘制，并由WPF界面线程恢复窗口和安排重绘。
+- 去掉恢复时反复切换置顶的操作，保留最大化状态；隐藏前关闭状态弹窗。
+- 增加绘制模式及托盘隐藏、恢复日志。构建和15组回归测试通过，本机本次托盘恢复已正常显示。
+- 说明见[v2.3.1更新记录](docs/releases/v2.3.1.md)。
+
+### v2.3
+
+- 显示器插拔、唤醒后自动刷新输入源，减少重复投影切换，失败状态如实显示。
+- 配置编辑保留离线设备，改进并发保存、取消和写入失败处理。
+- 加强连接身份校验、键鼠接管确认、文件落盘确认及断线恢复，剪贴板异步重试。
+- 窗口支持缩放，收紧卡片和文件共享页；当前状态位于标题右侧，点击弹出详情。
+- **两台电脑都应升级到2.3后重新连接**，保留原来的`DeskHoper-config`目录。
+
+完整说明见[v2.3更新记录](docs/releases/v2.3.md)。
+
 ### v2.2.4
 
 - **保持不息屏**：「显示器控制」新增开关，阻止系统自动关闭显示器，专治 Type-C 息屏后认不回来。接交流电才生效，笔记本用电池时自动放行省电
-- **两个包**：`-slim` 0.35 MB（要机器上有 .NET 8 桌面运行时）和默认包 58.3 MB（运行时打进 exe，什么都不用装），同一份代码同一个提交
+- **两个包**：`-slim`（需要.NET 8桌面运行时）和默认包（自带运行时），同一份代码同一个提交
 - 标题右侧显示当前版本号
 
 ## 贡献
 
-改代码前后各跑一次 `dotnet build DeskHoper.sln` 和上面那条测试命令，两边都要 0 警告、9 组全过。屏幕切换相关的改动需要一台真机加支持 DDC/CI 的外接显示器才能验证，纯代码评审测不出来。
+改代码前后各跑一次 `dotnet build DeskHoper.sln` 和上面那条测试命令，两边都要 0 警告、15 组全过。屏幕切换相关的改动需要一台真机加支持 DDC/CI 的外接显示器才能验证，纯代码评审测不出来。
 
 ## 许可
 

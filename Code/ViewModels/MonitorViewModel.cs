@@ -10,6 +10,7 @@ public sealed class MonitorViewModel : ObservableObject
     private MonitorInputMapping _inputMapping;
     private readonly Action<string> _reportStatus;
     private uint? _currentInput;
+    private bool _ddcWasAvailable;
     private string _lastSwitchResult = string.Empty;
     private readonly MonitorPreferencesService? _preferencesService;
     private string? _customName;
@@ -25,6 +26,7 @@ public sealed class MonitorViewModel : ObservableObject
         _preferencesService = preferencesService;
         _customName = device.CustomName;
         _currentInput = device.CurrentInput;
+        _ddcWasAvailable = device.IsDdcSupported;
         ReadInputCommand = new AsyncRelayCommand(ReadInputAsync);
         SwitchToDisplayPortCommand = new AsyncRelayCommand(() => SetInputAsync(_inputMapping.DisplayPort, "DP"));
         SwitchToUsbCCommand = new AsyncRelayCommand(() => SetInputAsync(_inputMapping.UsbC, "Type-C"));
@@ -41,13 +43,14 @@ public sealed class MonitorViewModel : ObservableObject
     public void UpdateFrom(MonitorDevice device, MonitorInputMapping mapping)
     {
         _device = device;
+        _ddcWasAvailable |= device.IsDdcSupported;
         _inputMapping = mapping;
         if (!IsEditingName && !string.Equals(_customName, device.CustomName, StringComparison.Ordinal)) _customName = device.CustomName;
         _currentInput = device.CurrentInput;
         foreach (var property in new[]
         {
             nameof(CustomName), nameof(Name), nameof(DisplayTitle), nameof(ModelSubtitle), nameof(Model), nameof(DisplayName), nameof(Identity),
-            nameof(Input), nameof(InputDisplayName), nameof(CurrentInputValue), nameof(IsOnline), nameof(IsDdcSupported), nameof(DdcStatus), nameof(DisplayNumber), nameof(Bounds), nameof(EditableName),
+            nameof(Input), nameof(InputDisplayName), nameof(CurrentInputValue), nameof(IsOnline), nameof(IsDdcSupported), nameof(IsExternal), nameof(DdcStatus), nameof(DisplayNumber), nameof(Bounds), nameof(EditableName),
             nameof(DisplayPortMapping), nameof(UsbCMapping), nameof(HdmiMapping), nameof(CanSwitchToDisplayPort), nameof(CanSwitchToUsbC), nameof(CanSwitchToHdmi),
             nameof(IsDisplayPortLearned), nameof(IsUsbCLearned), nameof(IsHdmiLearned)
         }) OnPropertyChanged(property);
@@ -68,11 +71,14 @@ public sealed class MonitorViewModel : ObservableObject
     public string Input => _currentInput is not { } value ? "读取失败" : $"{ToFriendlyInput(value)} ({value})";
     public string InputDisplayName => _currentInput is { } input ? ToFriendlyInput(input) : "未知输入源";
     public uint? CurrentInputValue => _currentInput;
-    public bool IsOnline => _currentInput.HasValue || _device.IsDdcSupported;
-    public bool IsDdcSupported => _device.IsDdcSupported;
-    public bool CanSwitchToDisplayPort => _device.IsDdcSupported;
-    public bool CanSwitchToUsbC => _device.IsDdcSupported;
-    public bool CanSwitchToHdmi => _device.IsDdcSupported && _inputMapping.Hdmi.HasValue;
+    public MonitorInputMapping InputMapping => _inputMapping;
+    public MonitorDevice Snapshot => _device with { CurrentInput = _currentInput, CustomName = _customName, IsDdcSupported = IsDdcSupported, DdcStatus = DdcStatus };
+    public bool IsOnline => true; // 断开设备由扫描结果从列表移除，读失败不代表离线。
+    public bool IsExternal => _device.IsExternal;
+    public bool IsDdcSupported => _ddcWasAvailable;
+    public bool CanSwitchToDisplayPort => IsDdcSupported;
+    public bool CanSwitchToUsbC => IsDdcSupported;
+    public bool CanSwitchToHdmi => IsDdcSupported && _inputMapping.Hdmi.HasValue;
     public bool IsDisplayPortLearned => _inputMapping.DisplayPort != 15;
     public bool IsUsbCLearned => _inputMapping.UsbC != 16;
     public bool IsHdmiLearned => _inputMapping.Hdmi is not 17 and not null;
@@ -81,7 +87,7 @@ public sealed class MonitorViewModel : ObservableObject
     public uint? HdmiMapping => _inputMapping.Hdmi;
     public bool IsEditingName { get => _isEditingName; private set => SetProperty(ref _isEditingName, value); }
     public string LastSwitchResult { get => _lastSwitchResult; private set => SetProperty(ref _lastSwitchResult, value); }
-    public string DdcStatus => _device.DdcStatus;
+    public string DdcStatus => !IsExternal ? "内置显示器，无需DDC控制" : _currentInput.HasValue ? "DDC可用" : "输入源暂时不可读";
     public AsyncRelayCommand ReadInputCommand { get; }
     public AsyncRelayCommand SwitchToDisplayPortCommand { get; }
     public AsyncRelayCommand SwitchToUsbCCommand { get; }
@@ -98,10 +104,12 @@ public sealed class MonitorViewModel : ObservableObject
     public Task SwitchToUsbCAsync() => SetInputAsync(_inputMapping.UsbC, "Type-C");
     public Task SwitchToHdmiAsync() => _inputMapping.Hdmi is { } hdmi ? SetInputAsync(hdmi, "HDMI") : Task.CompletedTask;
     public Task SetInputValueAsync(uint value) => SetInputAsync(value, ToFriendlyInput(value));
-    public async Task<uint?> ReadCurrentInputValueAsync()
+    public async Task<uint?> ReadCurrentInputValueAsync(CancellationToken cancellationToken = default)
     {
-        var value = await _ddcCiService.ReadInputAsync(Id);
-        if (value is { } current) { _currentInput = current; OnPropertyChanged(nameof(Input)); OnPropertyChanged(nameof(InputDisplayName)); OnPropertyChanged(nameof(CurrentInputValue)); }
+        var value = await _ddcCiService.ReadInputAsync(Id, cancellationToken);
+        _currentInput = value;
+        if (value.HasValue) _ddcWasAvailable = true;
+        foreach (var property in new[] { nameof(Input), nameof(InputDisplayName), nameof(CurrentInputValue), nameof(IsDdcSupported), nameof(DdcStatus), nameof(CanSwitchToDisplayPort), nameof(CanSwitchToUsbC), nameof(CanSwitchToHdmi) }) OnPropertyChanged(property);
         return value;
     }
     private async Task CommitRenameAsync() { if (!IsEditingName) return; var name = EditableName.Trim(); CustomName = name; if (_preferencesService is not null) await _preferencesService.RenameAsync(StableId, name); _renameOriginalName = name; IsEditingName = false; }
@@ -111,7 +119,7 @@ public sealed class MonitorViewModel : ObservableObject
     private async Task ReadInputAsync()
     {
         _reportStatus($"正在读取 {Name} 的输入源…");
-        _currentInput = await _ddcCiService.ReadInputAsync(Id);
+        await ReadCurrentInputValueAsync();
         OnPropertyChanged(nameof(Input));
         OnPropertyChanged(nameof(InputDisplayName));
         OnPropertyChanged(nameof(CurrentInputValue));
@@ -125,10 +133,12 @@ public sealed class MonitorViewModel : ObservableObject
         if (result.Succeeded)
         {
             _currentInput = value;
+            _ddcWasAvailable = true;
             OnPropertyChanged(nameof(Input));
             OnPropertyChanged(nameof(InputDisplayName));
             OnPropertyChanged(nameof(CurrentInputValue));
-            _reportStatus($"{Name} 已切换到 {name}（第 {result.Attempts} 次尝试成功）");
+            OnPropertyChanged(nameof(DdcStatus));
+            _reportStatus(result.Attempts == 0 ? $"{Name} 已处于 {name}" : $"{Name} 已切换到 {name}");
             LastSwitchResult = $"成功：{name}";
         }
         else { LastSwitchResult = $"失败：{name}（Win32 {result.LastError}）"; _reportStatus($"{Name} 切换到 {name} 失败（尝试 {result.Attempts} 次，Win32 错误 {result.LastError}）"); }

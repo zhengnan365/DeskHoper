@@ -73,17 +73,34 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public AsyncRelayCommand SetProjectionModeCommand { get; }
     public AsyncRelayCommand IdentifyMonitorsCommand { get; }
     public ObservableCollection<ProjectionModeViewModel> ProjectionModes { get; }
-    public string Status { get => _status; private set { if (SetProperty(ref _status, value)) { OnPropertyChanged(nameof(StatusMessage)); OnPropertyChanged(nameof(CurrentStatusText)); } } }
+    private string _lastOperationDetails = "暂无异常记录。";
+    public string LastOperationDetails { get => _lastOperationDetails; private set => SetProperty(ref _lastOperationDetails, value); }
+    public string Status
+    {
+        get => _status;
+        private set
+        {
+            if (!SetProperty(ref _status, value)) return;
+            if (new[] { "失败", "无法", "未保存", "超时", "不可用" }.Any(value.Contains))
+                LastOperationDetails = $"{DateTime.Now:HH:mm:ss}  {value}";
+            OnPropertyChanged(nameof(StatusMessage));
+            OnPropertyChanged(nameof(CurrentStatusText));
+            OnPropertyChanged(nameof(HasCurrentOperationError));
+        }
+    }
     public string CurrentProjectionLabel => ProjectionModes.FirstOrDefault(x => x.IsSelected)?.Title ?? "模式未知";
     public ObservableCollection<ProfileViewModel> Profiles { get; } = [];
-    public ProfileViewModel? CurrentProfile { get => _currentProfile; private set { if (SetProperty(ref _currentProfile, value)) { foreach (var profile in Profiles) profile.IsCurrent = profile == value; } } }
+    public ProfileViewModel? CurrentProfile { get => _currentProfile; private set { if (SetProperty(ref _currentProfile, value)) { foreach (var profile in Profiles) profile.IsCurrent = profile == value; OnPropertyChanged(nameof(CurrentConfigurationText)); } } }
+    public string CurrentConfigurationText => CurrentProfile is not null ? $"当前：{CurrentProfile.DisplayName}"
+        : Monitors.Any(monitor => monitor.IsExternal && monitor.CurrentInputValue.HasValue) ? "当前：自定义组合" : "当前：待识别";
     public ProjectionMode? CurrentProjectionMode { get => _currentProjectionMode; private set { if (SetProperty(ref _currentProjectionMode, value)) OnPropertyChanged(nameof(IsProjectionModeKnown)); } }
     public bool IsProjectionModeKnown => CurrentProjectionMode.HasValue;
     public bool IsSwitching { get => _isSwitching; private set => SetProperty(ref _isSwitching, value); }
     public string StatusMessage => Status;
     public string CurrentStatusText => Status;
+    public bool HasCurrentOperationError => new[] { "失败", "无法", "未保存", "超时", "不可用" }.Any(Status.Contains);
     public bool IsRefreshing { get => _isRefreshing; private set => SetProperty(ref _isRefreshing, value); }
-    private void UpdateSteadyStateStatus() { Status = CurrentProfile is not null ? $"当前：{CurrentProfile.DisplayName}" : Monitors.Any(m => m.IsDdcSupported && m.CurrentInputValue.HasValue) ? "当前：自定义组合" : "已就绪"; }
+    private void UpdateSteadyStateStatus() { OnPropertyChanged(nameof(CurrentConfigurationText)); Status = CurrentProfile is not null ? $"当前：{CurrentProfile.DisplayName}" : Monitors.Any(m => m.IsDdcSupported && m.CurrentInputValue.HasValue) ? "当前：自定义组合" : "已就绪"; }
     /// SDK 会往 InformationalVersion 后面追加 +<git sha>，界面上只要版本号。
     public string AppVersion { get; } = "v" + (typeof(MainViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0").Split('+')[0];
 
@@ -109,7 +126,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         KeepDisplayAwake = enabled;
     }
 
-    /// 电源插拔靠界面那边的 10 秒轮询重算；只在生效状态真的变了时才通知，别每跳都刷一遍绑定。
+    /// 电源插拔靠界面定时重算；只在生效状态真的变了时才通知，别每跳都刷一遍绑定。
     public void RefreshKeepDisplayAwake()
     {
         var wasHolding = _keepDisplayAwakeService.IsHolding;
@@ -123,7 +140,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _keepDisplayAwakeService.Apply(next);
         KeepDisplayAwake = next;
         Status = next ? _keepDisplayAwakeService.IsHolding ? "显示器常亮已开启" : "显示器常亮已开启，电池供电时暂不生效" : "显示器常亮已关闭";
-        try { await _appSettingsService.SaveAsync(await _appSettingsService.LoadAsync() with { KeepDisplayAwake = next }); }
+        try { await _appSettingsService.UpdateAsync(settings => settings with { KeepDisplayAwake = next }); }
         catch (Exception ex) { _ = AppLogger.ErrorAsync("保存显示器常亮设置失败", ex); }
     }
 
@@ -135,6 +152,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// 询问收不收文件。由界面赋值，会在后台线程被调用，实现自己负责切回 UI 线程。
     public Func<FileOffer, Task<bool>>? PeerOfferHandler { get; set; }
     public event Action? PeerConnected;
+    public event Action? PeerDisconnected;
 
     private PeerLink EnsureLink()
     {
@@ -143,11 +161,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _peerLink.StateChanged += OnPeerStateChanged;
         _peerLink.TextReceived += text => RemoteClipboardTextHandler?.Invoke(text);
         _peerLink.OfferHandler = offer => PeerOfferHandler is { } handler ? handler(offer) : Task.FromResult(false);
-        _peerLink.InputArmRequested += mode => _ = HandleInputArmAsync(mode);
-        _peerLink.InputAcked += mode => StartForwarding(mode);
-        _peerLink.InputRejected += reason => { StopForwarding(); InputErrorText = reason; };
-        _peerLink.InputStopped += () => { StopForwarding(); IsReceivingInput = false; };
-        _peerLink.InputModeChanged += mode => OnPeerInputModeChanged(mode);
+        _peerLink.InputArmRequested += (mode, requestId) => DispatchPeerInputAction(() => ObserveInputAsync(() => HandleInputArmAsync(mode, requestId)));
+        _peerLink.InputAcked += (mode, requestId) => DispatchPeerInputAction(() => ObserveInputAsync(() => StartForwardingAsync(mode, requestId)));
+        _peerLink.InputRejected += (reason, requestId) => DispatchPeerInputAction(() =>
+        {
+            if (!_inputRequests.TryAccept(requestId, out _)) return;
+            StopForwarding(); InputErrorText = reason;
+        });
+        _peerLink.InputStopped += () => DispatchPeerInputAction(() => { StopForwarding(); InputReceiver.ReleaseAll(); IsReceivingInput = false; });
+        _peerLink.InputModeChanged += mode => DispatchPeerInputAction(() => OnPeerInputModeChanged(mode));
         // 进行中的进度不能带超时，不然传到一半文案就没了；每来一条新的先把到期时间清掉。
         _peerLink.SendProgress += text => { _transferStatusUntil = default; SendProgressText = text; };
         _peerLink.ReceiveProgress += text => { _transferStatusUntil = default; ReceiveProgressText = text; };
@@ -179,15 +201,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void OnPeerStateChanged()
     {
+        if (_pairingWasConnected != IsPeerConnected)
+        {
+            _pairingWasConnected = IsPeerConnected;
+            IsPairingExpanded = !IsPeerConnected;
+        }
         OnPropertyChanged(nameof(IsPeerConnected));
         RaisePeerStatus();
         OnPropertyChanged(nameof(LocalPairingCode));
         OnPropertyChanged(nameof(IsPairingCodeShown));
         // 链路一断必须立刻交回：钩子还挂着而发不出去的话，用户面对的就是一台敲不动的电脑。
-        if (_peerLink?.IsConnected != true) { StopForwarding(); IsReceivingInput = false; }
-        if (_peerLink?.IsConnected != true) return;
+        if (_peerLink?.IsConnected != true)
+        {
+            // Invalidate clipboard callbacks immediately, before anything is queued on the UI dispatcher.
+            Interlocked.Increment(ref _inputConnectionVersion);
+            PeerDisconnected?.Invoke();
+            _inputRequests.Invalidate();
+            DispatchInputAction(() => { StopForwarding(); InputReceiver.ReleaseAll(); IsReceivingInput = false; });
+            return;
+        }
         // 链路刚建立就补一次：模式是"共用本端"的话不用人再去点一下。
-        _ = RequestInputArmAsync();
+        DispatchInputAction(() => ObserveInputAsync(RequestInputArmAsync));
         PeerConnected?.Invoke();
     }
 
@@ -224,8 +258,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         IsEditingLocalName = false;
         var name = EditableLocalName.Trim();
         if (name.Length == 0 || name == PeerLocalName) { EditableLocalName = PeerLocalName; return; }
-        var settings = await _peerSettingsService.LoadAsync();
-        await _peerSettingsService.SaveSettingsAsync(settings with { LocalName = name });
+        if (!await TryUpdatePeerSettingsAsync(settings => settings with { LocalName = name }, "本机名称")) return;
         PeerLocalName = name;
         ReportStatus($"本机名称已改成 {name}");
         await AppLogger.InfoAsync($"Local peer name changed to {name}");
@@ -316,18 +349,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task SaveAutoAcceptFilesAsync(bool enabled)
     {
-        var settings = await _peerSettingsService.LoadAsync();
-        if (settings.AutoAcceptFiles == enabled) return;
-        await _peerSettingsService.SaveSettingsAsync(settings with { AutoAcceptFiles = enabled });
+        if (!await TryUpdatePeerSettingsAsync(current => current with { AutoAcceptFiles = enabled }, "自动接收设置")) return;
         await AppLogger.InfoAsync($"File auto-accept {(enabled ? "enabled" : "disabled")}");
     }
 
     /// 界面上选的接收文件夹，传 null 或空表示回到默认目录。选完立刻生效，不用重开程序。
     public async Task SetReceiveDirectoryAsync(string? directory)
     {
-        var settings = await _peerSettingsService.LoadAsync();
-        if (string.Equals(settings.ReceiveDirectory?.Trim(), directory?.Trim(), StringComparison.OrdinalIgnoreCase)) return;
-        await _peerSettingsService.SaveSettingsAsync(settings with { ReceiveDirectory = directory });
+        if (!await TryUpdatePeerSettingsAsync(current => current with { ReceiveDirectory = directory }, "接收目录")) return;
         _peerLink?.ApplyReceiveDirectory(directory);
         ReceiveDirectory = PeerLink.ResolveReceiveDirectory(directory);
         OnPropertyChanged(nameof(IsReceiveDirectoryCustom));
@@ -336,6 +365,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     public bool IsPeerConnected => _peerLink?.IsConnected == true;
+    private bool _pairingWasConnected;
+    private bool _isPairingExpanded = true;
+    public bool IsPairingExpanded { get => _isPairingExpanded; set => SetProperty(ref _isPairingExpanded, value); }
 
     /// 直接显示在页面上的 6 位配对码，过期后自动变 null。
     public string? LocalPairingCode => _peerLink?.LocalPairingCode;
@@ -353,6 +385,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _ when _peerLink.State == PeerLinkState.Connected => $"已连接 {_peerLink.RemoteName}",
         _ when LocalPairingCode is not null => "等待配对",
         _ when _peerLink.State == PeerLinkState.Connecting => "正在连接对端…",
+        _ when _peerLink.State == PeerLinkState.Disconnected => "已配对，连接已断开",
         _ when _peerLink.State == PeerLinkState.Failed => "连接失败",
         _ => "未配对"
     };
@@ -441,6 +474,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private readonly ObservableCollection<InputModeViewModel> _inputModes = [];
     private InputForwarder? _forwarder;
+    private readonly InputControlRequests _inputRequests = new();
+    private readonly SemaphoreSlim _inputReleaseGate = new(1, 1);
+    private long _inputSelectionVersion;
+    private long _inputConnectionVersion;
+    private Task _inputModeRelease = Task.CompletedTask;
     private InputModeViewModel? _activeInputMode;
     private bool _isForwarding;
     private bool _isReceivingInput;
@@ -476,23 +514,53 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     /// 卡片本身就是单选按钮，选中状态由界面写进来。
-    private void OnInputModeSelected(InputModeViewModel mode) => _ = ApplyInputModeAsync(mode.Index, announce: true);
+    private void OnInputModeSelected(InputModeViewModel mode) => ObserveInputAsync(() => ApplyInputModeAsync(mode.Index, announce: true));
+
+    private static void DispatchInputAction(Action action)
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess()) action();
+        else if (!dispatcher.HasShutdownStarted) _ = dispatcher.InvokeAsync(action);
+    }
+
+    private void DispatchPeerInputAction(Action action)
+    {
+        var connection = Volatile.Read(ref _inputConnectionVersion);
+        DispatchInputAction(() =>
+        {
+            if (connection == Volatile.Read(ref _inputConnectionVersion) && _peerLink?.IsConnected == true) action();
+        });
+    }
+
+    private async void ObserveInputAsync(Func<Task> operation)
+    {
+        try { await operation(); }
+        catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested) { }
+        catch (Exception ex) { InputErrorText = $"键鼠共享失败：{ex.Message}"; await AppLogger.ErrorAsync("Input operation failed", ex); }
+    }
 
     private async Task ApplyInputModeAsync(int index, bool announce)
     {
         if (_activeInputMode?.Index == index) return;
         var target = _inputModes.FirstOrDefault(candidate => candidate.Index == index);
         if (target is null) return;
-        // 换卡片必须先交回，否则上一张卡片的钩子还挂在机器上。
-        await ReleaseInputAsync();
+        var selection = Interlocked.Increment(ref _inputSelectionVersion);
+        // Release starts synchronously; selection is updated immediately so the last click wins.
+        // The sender releases before announcing its mode; echoing another stop could cancel its new arm request.
+        var release = ReleaseInputCoreAsync(false, notifyPeer: announce);
+        _inputModeRelease = release;
         // 先定当前再刷 IsSelected：IsSelected 会回调进这个方法，先定下来就不会递归。
         _activeInputMode = target;
         foreach (var candidate in _inputModes) candidate.IsSelected = ReferenceEquals(candidate, target);
         RefreshInputStatus();
+        await release;
+        if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
         await SaveInputModesAsync();
+        if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
         if (_peerLink is { IsConnected: true } link)
         {
             if (announce) await link.SendInputModeAsync(index);
+            if (selection != Volatile.Read(ref _inputSelectionVersion) || _lifetimeCancellation.IsCancellationRequested) return;
             if (index == (int)InputMode.LocalControlsPeer) await RequestInputArmAsync();
         }
     }
@@ -503,55 +571,90 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var link = _peerLink;
         if (link is null || !link.IsConnected) return;
-        if (_activeInputMode?.Mode != InputMode.LocalControlsPeer || _isForwarding) return;
+        if (_activeInputMode?.Mode != InputMode.LocalControlsPeer || _isForwarding || _forwarder is not null || _inputRequests.HasPending || _lifetimeCancellation.IsCancellationRequested) return;
         InputErrorText = null;
-        if (!await link.SendInputArmAsync((int)InputMode.LocalControlsPeer)) InputErrorText = "接管请求发不出去，链路可能已经断了。";
+        var request = _inputRequests.Begin();
+        if (!await link.SendInputArmAsync((int)InputMode.LocalControlsPeer, request.Id) && _inputRequests.IsCurrent(request.Generation))
+        {
+            _inputRequests.Invalidate();
+            InputErrorText = "接管请求发不出去，链路可能已经断了。";
+        }
     }
 
     /// 对面选"共用本端"，这台自动切到"共用远端"，反过来也一样。对面不用再点一次。
     /// 但自动切的只是卡片，不是接管：真正开始屏蔽键盘仍要对面点"接管"并拿到这台确认。
-    private void OnPeerInputModeChanged(int peerIndex) => _ = ApplyInputModeAsync(peerIndex switch
+    private void OnPeerInputModeChanged(int peerIndex) => ObserveInputAsync(() => ApplyInputModeAsync(peerIndex switch
     {
         (int)InputMode.LocalControlsPeer => (int)InputMode.PeerControlsLocal,
         (int)InputMode.PeerControlsLocal => (int)InputMode.LocalControlsPeer,
         _ => (int)InputMode.Off
-    }, announce: false);
+    }, announce: false));
 
-    private async Task HandleInputArmAsync(int requested)
+    private async Task HandleInputArmAsync(int requested, string? requestId)
     {
+        var connection = Volatile.Read(ref _inputConnectionVersion);
+        await _inputModeRelease;
         var link = _peerLink;
-        if (link is null) return;
-        if (_activeInputMode?.Mode != InputMode.PeerControlsLocal)
+        if (connection != Volatile.Read(ref _inputConnectionVersion) || link is null || !link.IsConnected || _lifetimeCancellation.IsCancellationRequested) return;
+        if (string.IsNullOrEmpty(requestId) || requested != (int)InputMode.LocalControlsPeer || _activeInputMode?.Mode != InputMode.PeerControlsLocal)
         {
             InputErrorText = "这台没选「共用远端键鼠」，不能接收对端的键盘鼠标。";
-            await link.SendInputRejectAsync(InputErrorText);
+            await link.SendInputRejectAsync(InputErrorText, requestId);
             return;
         }
         link.SetAcceptingInput(true);
         IsReceivingInput = true;
-        await link.SendInputAckAsync(requested);
+        if (!await link.SendInputAckAsync(requested, requestId))
+        {
+            link.SetAcceptingInput(false);
+            InputReceiver.ReleaseAll();
+            IsReceivingInput = false;
+            return;
+        }
         await AppLogger.InfoAsync("Accepting injected input from the peer");
     }
 
-    private void StartForwarding(int mode)
+    private async Task StartForwardingAsync(int mode, string? requestId)
     {
-        if (_forwarder is not null) return;
+        if (mode != (int)InputMode.LocalControlsPeer || !_inputRequests.TryAccept(requestId, out var generation)) return;
+        if (_forwarder is not null || _activeInputMode?.Mode != InputMode.LocalControlsPeer || _lifetimeCancellation.IsCancellationRequested) return;
         var link = _peerLink;
-        if (link is null) return;
+        if (link is null || !link.IsConnected) return;
         ResetInputStats();
-        _forwarder = new InputForwarder(
-            async key => { Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; await link.SendKeyboardAsync(key); },
-            async mouse => { Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; await link.SendMouseAsync(mouse); },
-            () => _ = ReleaseInputAsync(),
+        var forwarder = new InputForwarder(
+            async key => { if (!await link.SendKeyboardAsync(key)) throw new IOException("键盘输入发送失败。"); Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; },
+            async mouse => { if (!await link.SendMouseAsync(mouse)) throw new IOException("鼠标输入发送失败。"); Interlocked.Increment(ref _framesSent); _lastInputActivity = DateTimeOffset.Now; },
+            () => DispatchInputAction(() => ObserveInputAsync(ReleaseInputAsync)),
             () => _shareKeyboard,
             () => _shareMouse);
-        _forwarder.Start();
+        _forwarder = forwarder;
+        var result = await forwarder.StartAsync();
+        if (!_inputRequests.IsCurrent(generation) || !ReferenceEquals(_forwarder, forwarder) || !ReferenceEquals(_peerLink, link)
+            || !link.IsConnected || _activeInputMode?.Mode != InputMode.LocalControlsPeer || _lifetimeCancellation.IsCancellationRequested)
+        {
+            forwarder.Dispose();
+            return;
+        }
+        if (!result.Success || !forwarder.IsRunning)
+        {
+            InputErrorText = result.Error ?? forwarder.FailureReason ?? "输入接管启动失败，本机键鼠已恢复。";
+            await ReleaseInputCoreAsync(false);
+            return;
+        }
         IsForwarding = true;
         _ = AppLogger.InfoAsync($"Input forwarding armed, mode {mode}");
+        await forwarder.Completion;
+        if (ReferenceEquals(_forwarder, forwarder))
+        {
+            InputErrorText = forwarder.FailureReason ?? "输入转发已停止，本机键鼠已恢复。";
+            await ReleaseInputCoreAsync(false);
+        }
     }
 
     private void StopForwarding()
     {
+        _inputRequests.Invalidate();
+        Interlocked.Increment(ref _inputSelectionVersion);
         var forwarder = _forwarder;
         if (forwarder is null) return;
         _forwarder = null;
@@ -559,26 +662,43 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         IsForwarding = false;
     }
 
-    private async Task ReleaseInputAsync()
+    private Task ReleaseInputAsync() => ReleaseInputCoreAsync(true);
+
+    private async Task ReleaseInputCoreAsync(bool invalidateSelection, bool notifyPeer = true)
     {
-        StopForwarding();
+        if (invalidateSelection) Interlocked.Increment(ref _inputSelectionVersion);
+        var generation = _inputRequests.Invalidate();
+        var forwarder = _forwarder;
+        _forwarder = null;
+        forwarder?.Dispose();
+        IsForwarding = false;
         var link = _peerLink;
-        if (link is { AcceptingInput: true })
-        {
-            link.SetAcceptingInput(false);
-            await link.SendInputStopAsync();
-        }
+        link?.SetAcceptingInput(false);
+        InputReceiver.ReleaseAll();
         IsReceivingInput = false;
         RefreshInputStatus();
+        await _inputReleaseGate.WaitAsync();
+        try
+        {
+            if (forwarder is not null)
+            {
+                try { await forwarder.StopAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
+                catch (TimeoutException) { await AppLogger.InfoAsync("Input hooks released; pending network releases will finish in background"); }
+            }
+            if (notifyPeer && link is not null && ReferenceEquals(link, _peerLink) && link.IsConnected && _inputRequests.IsCurrent(generation))
+            {
+                try { await link.SendInputStopAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
+                catch (TimeoutException) { await AppLogger.InfoAsync("Input stop notification timed out; local control released"); }
+            }
+        }
+        finally { _inputReleaseGate.Release(); }
     }
 
     private async Task SaveInputModesAsync()
     {
-        var settings = await _peerSettingsService.LoadAsync();
         var names = _inputModes.Select(mode => mode.Name).ToList();
         var active = _activeInputMode?.Index ?? 0;
-        if (settings.KeyboardMouseActive == active && settings.KeyboardMouseNames.SequenceEqual(names)) return;
-        await _peerSettingsService.SaveSettingsAsync(settings with { KeyboardMouseNames = names, KeyboardMouseActive = active });
+        await TryUpdatePeerSettingsAsync(current => current with { KeyboardMouseNames = names, KeyboardMouseActive = active }, "键鼠模式");
     }
 
     private void LoadInputModes(PeerSettings settings)
@@ -607,9 +727,21 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task SaveShareFlagsAsync()
     {
-        var settings = await _peerSettingsService.LoadAsync();
-        if (settings.ShareKeyboard == _shareKeyboard && settings.ShareMouse == _shareMouse) return;
-        await _peerSettingsService.SaveSettingsAsync(settings with { ShareKeyboard = _shareKeyboard, ShareMouse = _shareMouse });
+        var keyboard = _shareKeyboard;
+        var mouse = _shareMouse;
+        await TryUpdatePeerSettingsAsync(current => current with { ShareKeyboard = keyboard, ShareMouse = mouse }, "键鼠共享开关");
+    }
+
+    private async Task<bool> TryUpdatePeerSettingsAsync(Func<PeerSettings, PeerSettings> update, string name)
+    {
+        try { await _peerSettingsService.UpdateAsync(update, _lifetimeCancellation.Token); return true; }
+        catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested) { return false; }
+        catch (Exception ex)
+        {
+            Status = $"{name}未保存：{ex.Message}";
+            await AppLogger.ErrorAsync($"Could not save {name}", ex);
+            return false;
+        }
     }
 
     /// 界面每秒刷一次。转发中的时候人最需要的就是"到底有没有东西过去"这个数字。
@@ -688,6 +820,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public async Task RefreshAsync()
     {
+        if (IsRefreshing || _lifetimeCancellation.IsCancellationRequested) return;
         IsRefreshing = true;
         Status = "正在检测显示器与 DDC/CI 状态…";
         try
@@ -695,13 +828,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             var savedPreferences = await _monitorPreferencesService.LoadAsync();
             _activeMappings.Clear();
             _scannedKeys.Clear();
-            var scanned = await _discoveryService.ScanAsync(new Progress<MonitorDevice>(device => MergeMonitor(device, savedPreferences)));
+            var scanned = await _discoveryService.ScanAsync(new Progress<MonitorDevice>(device => MergeMonitor(device, savedPreferences)), _lifetimeCancellation.Token);
             for (var index = Monitors.Count - 1; index >= 0; index--) if (!_scannedKeys.Contains(Monitors[index].StableId)) Monitors.RemoveAt(index);
             MergeProfiles(await _profileService.LoadOrCreateDefaultsAsync(scanned));
             await RefreshProjectionModeAsync();
             UpdateCurrentProfileFromInputs();
             UpdateSteadyStateStatus();
         }
+        catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested) { }
         catch (Exception ex) { Status = $"检测失败：{ex.Message}"; _ = AppLogger.ErrorAsync("Refresh failed", ex); }
         finally { IsRefreshing = false; }
     }
@@ -737,14 +871,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
     private async Task SetProjectionAsync(ProjectionMode mode)
     {
+        if (IsSwitching) return;
+        IsSwitching = true;
+        ++_switchValidationVersion;
+        try
+        {
         Status = $"正在切换到{GetProjectionName(mode)}…";
-        var result = await _projectionService.ApplyAsync(mode);
+        var result = await _projectionService.ApplyAsync(mode, _lifetimeCancellation.Token);
+        if (result.AppliedMode is { } actualMode) SelectProjectionMode(actualMode);
         if (result.Succeeded)
         {
             if (result.AppliedMode is { } detectedMode) { SelectProjectionMode(detectedMode); Status = $"已切换到{GetProjectionName(detectedMode)}"; }
             else { SelectProjectionMode(ProjectionMode.Unchanged); Status = $"Windows 已执行{GetProjectionName(mode)}，但当前模式未能检测"; }
         }
         else Status = $"投影模式切换失败：{result.ErrorMessage}";
+        }
+        finally { IsSwitching = false; }
     }
     private async Task RefreshProjectionModeAsync()
     {
@@ -753,61 +895,106 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         foreach (var item in ProjectionModes) item.IsSelected = item.Mode == mode;
         OnPropertyChanged(nameof(CurrentProjectionLabel));
     }
-    private void SelectProjectionMode(ProjectionMode mode) { foreach (var item in ProjectionModes) item.IsSelected = item.Mode == mode; OnPropertyChanged(nameof(CurrentProjectionLabel)); }
+    private void SelectProjectionMode(ProjectionMode mode) { CurrentProjectionMode = mode == ProjectionMode.Unchanged ? null : mode; foreach (var item in ProjectionModes) item.IsSelected = item.Mode == mode; OnPropertyChanged(nameof(CurrentProjectionLabel)); }
     private Task ExecuteProfileAsync(SwitchProfile profile) => ExecuteProfileAsync(Profiles.FirstOrDefault(item => item.Profile == profile) ?? new ProfileViewModel(profile, ExecuteProfileAsync));
 
     private async Task ExecuteProfileAsync(ProfileViewModel profile)
     {
         if (IsSwitching) return;
+        if (!profile.IsConfigured) { Status = "切换配置尚未完成，请点击编辑选择显示器输入源"; return; }
         IsSwitching = true;
         try
         {
             Status = $"正在切换到{profile.Name}…";
-            var result = await _profileExecutionService.ApplyAsync(profile.Profile);
-            foreach (var monitor in Monitors)
+            var version = ++_switchValidationVersion;
+            var result = await _profileExecutionService.ApplyAsync(profile.Profile, _lifetimeCancellation.Token);
+            foreach (var monitor in Monitors.ToArray())
                 if (result.InputResults.TryGetValue(monitor.Id, out var input) && input.Succeeded)
                     await monitor.ReadInputCommand.ExecuteAsync();
-            profile.LastSwitchResult = result.InputResults.Values.All(x => x.Succeeded) ? "切换成功" : "部分显示器切换失败";
-            // 刚切完那一下，显示器常常还在报过渡值，读出来是"未知输入源"，
-            // 拿输入值去反推当前是哪个按钮必然推不出来，选中态就掉了。先按"我刚切到它"标上。
-            CurrentProfile = profile;
-            Status = $"已切换到{profile.Name}";
-            _ = RevalidateAfterSwitchAsync();
+            if (result.ProjectionResult?.AppliedMode is { } applied) SelectProjectionMode(applied);
+            profile.LastSwitchResult = result.Succeeded ? "切换成功" : result.HasAnySuccess ? "部分切换成功" : "切换失败";
+            CurrentProfile = result.Succeeded ? profile : null;
+            Status = result.Succeeded ? $"已切换到{profile.Name}" : $"{profile.LastSwitchResult}：{result.FailureDetails}";
+            _ = RevalidateAfterSwitchAsync(version, result.Succeeded);
         }
         finally { IsSwitching = false; }
     }
 
     private int _unknownInputPolls;
+    private readonly DisplayRefreshSchedule _displayRefreshSchedule = new();
+    private bool _autoInputRefreshRunning;
+    private DateTimeOffset _nextUnknownInputProbe;
+    private DateTimeOffset _nextDdcRecoveryScan;
 
-    /// 刚切完那一下 DDC 经常短暂读不到值，界面就一直挂着"未知输入源"。这里只在确实有
-    /// 显示器读不出来时才回头补读，健康状态下一律不碰 DDC；连续补读几轮还是读不到，
-    /// 说明句柄表已经被 Windows 的重新枚举搞旧了，就整表重扫一次把它重建回来。
+    public void ScheduleDisplayRefresh(string reason)
+    {
+        if (_lifetimeCancellation.IsCancellationRequested) return;
+        _displayRefreshSchedule.Request(DateTimeOffset.UtcNow);
+        _unknownInputPolls = 0;
+        _ = AppLogger.InfoAsync($"Display refresh scheduled reason={reason}");
+    }
+
+    /// 插线及唤醒后限次重扫；窗口结束后只对已支持 DDC 的未知输入每十秒补读。
+    /// 没有待处理事件且输入正常时不调用 DDC。
     public async Task AutoRefreshUnknownInputsAsync()
     {
-        if (IsSwitching || IsRefreshing) return;
-        var stuck = Monitors.Where(monitor => monitor.IsDdcSupported && monitor.CurrentInputValue is null).ToList();
-        if (stuck.Count == 0) { _unknownInputPolls = 0; return; }
-        if (++_unknownInputPolls >= 6)
+        if (IsSwitching || IsRefreshing || _autoInputRefreshRunning || _lifetimeCancellation.IsCancellationRequested) return;
+        _autoInputRefreshRunning = true;
+        try
         {
-            _unknownInputPolls = 0;
-            await RefreshAsync();
-            return;
+            var now = DateTimeOffset.UtcNow;
+            // 插线时可能整台显示器都尚未枚举出来，或首次 DDC 读取失败。
+            // 不能只对 IsDdcSupported 的旧卡片补读，需在短暂窗口内重新发现设备。
+            if (_displayRefreshSchedule.TryTakeDue(now))
+            {
+                _nextUnknownInputProbe = now.AddSeconds(10);
+                await AppLogger.InfoAsync("Display refresh automatic scan");
+                await RefreshAsync();
+                return;
+            }
+            if (now < _nextUnknownInputProbe) return;
+            _nextUnknownInputProbe = now.AddSeconds(10);
+            var stuck = Monitors.Where(monitor => monitor.IsExternal && monitor.CurrentInputValue is null).ToList();
+            if (stuck.Count == 0) { _unknownInputPolls = 0; return; }
+            if (stuck.Any(monitor => !monitor.IsDdcSupported))
+            {
+                // 尚未证明具备 DDC 的设备也能恢复；不支持 DDC 时退避到一分钟一次。
+                if (now >= _nextDdcRecoveryScan)
+                {
+                    _nextDdcRecoveryScan = now.AddMinutes(1);
+                    await RefreshAsync();
+                }
+                return;
+            }
+            if (++_unknownInputPolls >= 6)
+            {
+                _unknownInputPolls = 0;
+                await RefreshAsync();
+                return;
+            }
+            foreach (var monitor in stuck) await monitor.ReadCurrentInputValueAsync(_lifetimeCancellation.Token);
+            UpdateCurrentProfileFromInputs();
         }
-        foreach (var monitor in stuck) await monitor.ReadCurrentInputValueAsync();
-        UpdateCurrentProfileFromInputs();
+        catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested) { }
+        catch (Exception ex) { await AppLogger.ErrorAsync("Automatic input refresh failed", ex); }
+        finally { _autoInputRefreshRunning = false; }
     }
 
     /// 等显示器把新输入源稳定报出来之后再看一眼，顺手把"未知输入源"刷成真实值。
-    private async Task RevalidateAfterSwitchAsync()
+    private int _switchValidationVersion;
+    private async Task RevalidateAfterSwitchAsync(int version, bool updateStatus)
     {
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(2), _lifetimeCancellation.Token);
-            foreach (var monitor in Monitors.Where(m => m.IsDdcSupported)) await monitor.ReadInputCommand.ExecuteAsync();
+            if (version != _switchValidationVersion || IsSwitching) return;
+            foreach (var monitor in Monitors.Where(m => m.IsDdcSupported).ToArray()) await monitor.ReadCurrentInputValueAsync();
+            if (version != _switchValidationVersion) return;
             UpdateCurrentProfileFromInputs();
-            UpdateSteadyStateStatus();
+            if (updateStatus) UpdateSteadyStateStatus();
         }
         catch (OperationCanceledException) { }
+        catch (Exception ex) { await AppLogger.ErrorAsync("Switch revalidation failed", ex); }
     }
 
     private Task SwitchDefaultProfileAsync(string id, string legacyName) => Profiles.FirstOrDefault(p => p.Profile.Id == id) is { } profile ? ExecuteProfileAsync(profile) : Profiles.FirstOrDefault(p => p.Name == legacyName) is { } legacy ? ExecuteProfileAsync(legacy) : Task.CompletedTask;
@@ -818,12 +1005,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         foreach (var monitor in candidates)
         {
             var value = await monitor.ReadCurrentInputValueAsync();
-            if (value is null || !_activeMappings.TryGetValue(monitor.Id, out var mapping))
+            var mapping = monitor.InputMapping;
+            if (value is null)
             { Status = $"无法保存 {profile.Name}：{monitor.DisplayTitle} 当前输入未识别，请先学习输入源"; return; }
             var source = mapping.ToSource(value.Value);
             if (source == MonitorInputSource.Unknown) { Status = $"无法保存 {profile.Name}：{monitor.DisplayTitle} 当前输入未识别，请先学习输入源"; return; }
             var kind = source switch { MonitorInputSource.DisplayPort => InputSourceKind.DisplayPort, MonitorInputSource.UsbC => InputSourceKind.UsbC, MonitorInputSource.Hdmi => InputSourceKind.Hdmi, _ => throw new InvalidOperationException() };
-            targets.Add(new SwitchProfileMonitor { StableId = monitor.StableId, InputKind = kind, Input = value.Value });
+            targets.Add(new SwitchProfileMonitor { StableId = monitor.StableId, InputKind = kind, Input = value.Value, DisplayName = monitor.DisplayTitle, DisplayNumber = monitor.DisplayNumber, Model = monitor.Model });
         }
         var updated = new SwitchProfile { Id = profile.Profile.Id, Name = profile.Name, ProjectionMode = profile.ProjectionMode, Monitors = targets };
         await _profileService.UpdateAsync(updated);
@@ -844,6 +1032,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void UpdateCurrentProfileFromInputs()
     {
+        foreach (var monitor in Monitors) _activeMappings[monitor.Id] = monitor.InputMapping;
         var current = Monitors.Where(m => m.IsDdcSupported).ToDictionary(m => m.StableId, m => m.CurrentInputValue, StringComparer.Ordinal);
         // 一台都读不出输入源时不清空选中态：这时候"没匹配上"只是因为没证据，不是因为真的切到了别的按钮。
         if (current.Values.Any(value => value is not null))
@@ -866,6 +1055,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _lifetimeCancellation.Cancel();
         // 必须在任何 await 之前、也就是还在 UI 线程上释放：执行状态是按线程记的。
         _keepDisplayAwakeService.Dispose();
+        InputReceiver.ReleaseAll();
         if (_identificationPresenter is IDisposable presenter) presenter.Dispose();
         StopForwarding();
         if (_discovery is not null) { var discovery = _discovery; _discovery = null; await discovery.DisposeAsync(); }
@@ -875,6 +1065,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public void RequestShutdown()
     {
         _lifetimeCancellation.Cancel();
+        _keepDisplayAwakeService.Dispose();
+        InputReceiver.ReleaseAll();
+        StopForwarding();
         if (_identificationPresenter is IDisposable presenter) presenter.Dispose();
         _ddcCiService.RequestShutdown();
     }

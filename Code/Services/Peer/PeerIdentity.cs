@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 namespace MonitorSwitch.Services;
@@ -56,7 +56,12 @@ public sealed class PeerIdentity : IDisposable
     {
         using var key = RSA.Create(2048);
         var request = new CertificateRequest($"CN={subjectName}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        return new PeerIdentity(request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.AddMinutes(30)), persisted: false);
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.AddMinutes(30));
+        // Schannel 不接受纯 ephemeral 私钥。导入不带 PersistKeySet 的临时密钥容器，
+        // 不添加到证书存储，证书 Dispose 时由系统清理私钥。
+        var password = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        return new PeerIdentity(new X509Certificate2(generated.Export(X509ContentType.Pfx, password), password,
+            X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable), persisted: false);
     }
 
     public byte[] Sign(byte[] challenge)

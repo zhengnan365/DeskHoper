@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.IO;
 
 namespace MonitorSwitch.Services;
@@ -17,6 +17,8 @@ public enum FrameType : byte
     FileChunk = 12,
     FileDone = 13,
     FileEnd = 14,
+    FileCommitted = 15,
+    FileChunkAck = 16,
     InputArm = 20,
     InputAck = 21,
     InputReject = 22,

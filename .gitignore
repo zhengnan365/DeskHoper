@@ -12,6 +12,8 @@ logs/
 *.corrupt
 .codex/
 DeskHoper-config/
+# 本机排查记录可能包含设备名、系统事件和个人路径
+docs/diagnostics/
 
 # VitePress 站点
 website/node_modules/

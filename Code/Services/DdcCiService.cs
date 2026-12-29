@@ -33,6 +33,13 @@ public sealed class DdcCiService : IDdcCiService
         try
         {
             ThrowIfDisposed();
+            var alreadySelected = await Task.Run(() => _leases.TryGetValue(monitorId, out var lease)
+                && TryReadInput(lease.Handle, out var current) && current == inputValue, cancellationToken);
+            if (alreadySelected)
+            {
+                await AppLogger.InfoAsync($"DDC input already matches monitor={monitorId} value={inputValue}; skipped write");
+                return new DdcOperationResult(true, 0, 0, stopwatch.Elapsed);
+            }
             var first = await WriteOnceAsync(monitorId, inputValue, stopwatch, cancellationToken);
             if (first.Succeeded) return first;
             // 切输入源、改投影模式、显示器休眠唤醒都会让 Windows 重新枚举显示设备，手里的
@@ -95,7 +102,8 @@ public sealed class DdcCiService : IDdcCiService
                         adopted[i] = true;
                         var bounds = new DisplayBounds(info.rcMonitor.Left, info.rcMonitor.Top, info.rcMonitor.Right - info.rcMonitor.Left, info.rcMonitor.Bottom - info.rcMonitor.Top);
                         var canRead = TryReadInput(lease.Handle, out var input);
-                        var settled = BuildDevice(id, identity, physical, displayName, hMonitor, bounds, results.Count + 1, canRead ? input : null, canRead, canRead ? "DDC/CI 可读取" : "DDC/CI 不可读取或当前不可用");
+                        var settled = BuildDevice(id, identity, physical, displayName, hMonitor, bounds, results.Count + 1, canRead ? input : null, canRead, canRead ? "DDC/CI 可读取" : "输入源暂时不可读，等待重试")
+                            with { IsExternal = !MonitorIdentityService.IsInternalDisplay(displayName) };
                         results.Add(settled);
                         if (results.Count == 1) _ = AppLogger.PerfAsync($"First monitor readyMs={stopwatch.ElapsedMilliseconds} display={displayName}");
                         progress?.Report(settled);

@@ -4,6 +4,17 @@ using MonitorSwitch.Models;
 using MonitorSwitch.Services;
 using MonitorSwitch.ViewModels;
 
+if (args.Contains("--configuration")) { await ConfigurationLocationTests.RunAsync(); await ConfigurationReliabilityTests.RunAsync(); await ProfileConfigurationTests.RunAsync(); return; }
+await ConfigurationLocationTests.RunAsync();
+if (args.Contains("--display-refresh")) { DisplayRefreshTests.Run(); return; }
+if (args.Contains("--display-reliability")) { await DisplayReliabilityTests.RunAsync(); return; }
+if (args.Contains("--network-reliability")) { await NetworkReliabilityTests.RunAsync(); return; }
+await ConfigurationReliabilityTests.RunAsync();
+await ProfileConfigurationTests.RunAsync();
+await InputClipboardReliabilityTests.RunAsync();
+await DisplayReliabilityTests.RunAsync();
+await NetworkReliabilityTests.RunAsync();
+DisplayRefreshTests.Run();
 var failures = new List<string>();
 Assert(ProjectionService.GetDisplaySwitchArgument(ProjectionMode.Internal) == "/internal", "仅电脑屏幕必须映射 /internal");
 Assert(ProjectionService.GetDisplaySwitchArgument(ProjectionMode.Duplicate) == "/clone", "复制必须映射 /clone");
@@ -149,7 +160,7 @@ Assert(await linkA.SendTextAsync("你好"), "已连接时发送文本帧必须�
 Assert(await arrivedAtB.Task.WaitAsync(TimeSpan.FromSeconds(3)) == "你好", "文本帧必须原样到达对端");
 await linkB.DisconnectAsync();
 await Task.Delay(400);
-Assert(!linkA.IsConnected && linkA.State == PeerLinkState.Unpaired, "对端主动断开后本机必须退出已连接状态");
+Assert(!linkA.IsConnected && linkA.State == PeerLinkState.Disconnected, "对端主动断开后本机必须退出已连接状态并保留已配对身份");
 Assert(await linkB.ConnectAsync("127.0.0.1", code: null, peerPort) && linkA.IsConnected, "已 pin 的对端必须能免配对码重连");
 await linkA.DisposeAsync();
 await linkB.DisposeAsync();
@@ -248,11 +259,11 @@ xferB.SetAcceptingInput(true);
 Assert(await xferA.SendKeyboardAsync(new KeyboardInput(true, false, 0x42, 0x2E)), "放行后键盘帧写入应该成功");
 Assert((await injected.Task.WaitAsync(TimeSpan.FromSeconds(3))).VirtualKey == 0x42, "放行之后键盘帧必须送到注入回调");
 var armSeen = new TaskCompletionSource<int>();
-xferB.InputArmRequested += mode => armSeen.TrySetResult(mode);
+xferB.InputArmRequested += (mode, _) => armSeen.TrySetResult(mode);
 await xferA.SendInputArmAsync(1);
 Assert(await armSeen.Task.WaitAsync(TimeSpan.FromSeconds(3)) == 1, "接管请求必须带上键鼠模式，两台机器靠它对上");
 var rejectSeen = new TaskCompletionSource<string>();
-xferA.InputRejected += reason => rejectSeen.TrySetResult(reason);
+xferA.InputRejected += (reason, _) => rejectSeen.TrySetResult(reason);
 await xferB.SendInputRejectAsync("两张卡片不是同一张。");
 Assert(await rejectSeen.Task.WaitAsync(TimeSpan.FromSeconds(3)) == "两张卡片不是同一张。", "被拒绝时原因必须原样送回控制端，否则用户只知道按了没反应");
 var modeSeen = new TaskCompletionSource<int>();

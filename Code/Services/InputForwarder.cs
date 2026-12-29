@@ -29,18 +29,32 @@ public sealed class InputForwarder : IDisposable
     private readonly UserInput.HookProc _mouseProc;
     private readonly UserInput.WndProc _rawProc;
     private const int RawBufferBytes = 512;
+    private readonly string _rawClassName = $"DeskHoper.RawInput.{Guid.NewGuid():N}";
     private nint _rawWindow;
     private nint _rawBuffer;
-    private readonly CancellationTokenSource _cancellation = new();
+    private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<InputStartupResult> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _startGate = new();
+    private readonly InputHookCallbacks? _testHooks;
+    private readonly Dictionary<ushort, KeyboardInput> _forwardedKeys = new();
+    private readonly HashSet<uint> _forwardedButtons = new();
+    private int _stopRequested;
+    public Task Completion => _completion.Task;
     private nint _keyboardHook;
     private nint _mouseHook;
     private uint _win32ThreadId;
     private int _started;
+    private int _running;
+    public string? FailureReason { get; private set; }
 
     /// 发送委托要 await 回来：不等待的话泵会跑到网络前面，把帧堆在队列里，
     /// 一旦有次抖动就变成"攒一批再放出去"的橡皮筋手感。同时最多一帧在飞。
     public InputForwarder(Func<KeyboardInput, Task> sendKeyboard, Func<MouseInput, Task> sendMouse, Action escapePressed, Func<bool> shareKeyboard, Func<bool> shareMouse)
+        : this(sendKeyboard, sendMouse, escapePressed, shareKeyboard, shareMouse, null) { }
+
+    internal InputForwarder(Func<KeyboardInput, Task> sendKeyboard, Func<MouseInput, Task> sendMouse, Action escapePressed, Func<bool> shareKeyboard, Func<bool> shareMouse, InputHookCallbacks? testHooks)
     {
+        _testHooks = testHooks;
         _sendKeyboard = sendKeyboard;
         _sendMouse = sendMouse;
         _escapePressed = escapePressed;
@@ -52,50 +66,115 @@ public sealed class InputForwarder : IDisposable
         _rawProc = RawWindowProc;
     }
 
-    public bool IsRunning => Volatile.Read(ref _started) == 1;
+    public bool IsRunning => Volatile.Read(ref _running) == 1;
 
     public void Start()
     {
-        if (Interlocked.Exchange(ref _started, 1) == 1) return;
-        var thread = new Thread(Run) { IsBackground = true, Name = "DeskHoper.InputForwarder" };
-        thread.Start();
+        lock (_startGate)
+        {
+            if (_stopRequested != 0 || _started != 0) return;
+            _started = 1;
+            try
+            {
+                var thread = new Thread(Run) { IsBackground = true, Name = "DeskHoper.InputForwarder" };
+                thread.Start();
+            }
+            catch (Exception ex)
+            {
+                FailureReason = ex.Message;
+                _stopRequested = 1;
+                _ready.TrySetResult(new(false, ex.Message));
+                _completion.TrySetResult();
+            }
+        }
     }
+
+    public Task<InputStartupResult> StartAsync() { Start(); return _ready.Task; }
 
     private void Run()
     {
-        _win32ThreadId = GetCurrentThreadId();
-        var instance = UserInput.GetModuleHandle(null);
-        _rawBuffer = Marshal.AllocHGlobal(RawBufferBytes);
-        StartRawMouse(instance);
-        _keyboardHook = UserInput.SetWindowsHookEx(UserInput.WhKeyboardLl, _keyboardProc, instance, 0);
-        _mouseHook = UserInput.SetWindowsHookEx(UserInput.WhMouseLl, _mouseProc, instance, 0);
-        if (_keyboardHook == nint.Zero && _mouseHook == nint.Zero)
+        var instance = nint.Zero;
+        var initializationAttempted = false;
+        Task pump = Task.CompletedTask;
+        try
         {
-            Volatile.Write(ref _started, 0);
-            _ = AppLogger.ErrorAsync("Input hooks could not be installed", new InvalidOperationException("SetWindowsHookEx 两次都返回 0。"));
-            return;
+            if (Volatile.Read(ref _stopRequested) != 0) return;
+            if (_testHooks is not null) { initializationAttempted = true; _testHooks.Initialize(); }
+            else
+            {
+                _win32ThreadId = GetCurrentThreadId();
+                PeekMessage(out _, nint.Zero, 0, 0, 0);
+                instance = UserInput.GetModuleHandle(null);
+                _rawBuffer = Marshal.AllocHGlobal(RawBufferBytes);
+                StartRawMouse(instance); // Throw before installing blocking hooks if mouse motion cannot be read.
+                _keyboardHook = UserInput.SetWindowsHookEx(UserInput.WhKeyboardLl, _keyboardProc, instance, 0);
+                if (_keyboardHook == 0) throw new InvalidOperationException($"键盘钩子安装失败，错误码 {Marshal.GetLastWin32Error()}。");
+                _mouseHook = UserInput.SetWindowsHookEx(UserInput.WhMouseLl, _mouseProc, instance, 0);
+                if (_mouseHook == 0) throw new InvalidOperationException($"鼠标钩子安装失败，错误码 {Marshal.GetLastWin32Error()}。");
+            }
+            if (Volatile.Read(ref _stopRequested) != 0) return;
+            Volatile.Write(ref _running, 1);
+            pump = PumpChannelsAsync();
+            _ready.TrySetResult(new(true, null));
+            if (_testHooks is not null) _testHooks.MessageLoop();
+            else while (Volatile.Read(ref _stopRequested) == 0)
+            {
+                var result = GetMessage(out var message, nint.Zero, 0, 0);
+                if (result == 0) break;
+                if (result < 0) throw new InvalidOperationException($"输入消息循环失败，错误码 {Marshal.GetLastWin32Error()}。");
+                TranslateMessage(ref message);
+                DispatchMessage(ref message);
+            }
         }
-        _ = PumpChannelsAsync(_cancellation.Token);
-        // 低级钩子的回调是在装它的那个线程上派发的，所以这个线程必须有消息循环。WM_INPUT 也走同一个循环。
-        while (GetMessage(out var message, nint.Zero, 0, 0) > 0)
+        catch (Exception ex)
         {
-            TranslateMessage(ref message);
-            DispatchMessage(ref message);
+            FailureReason = ex.Message;
+            _ = AppLogger.ErrorAsync("Input forwarding failed", ex);
         }
-        if (_keyboardHook != nint.Zero) UserInput.UnhookWindowsHookEx(_keyboardHook);
-        if (_mouseHook != nint.Zero) UserInput.UnhookWindowsHookEx(_mouseHook);
-        _keyboardHook = _mouseHook = nint.Zero;
-        if (_rawWindow != nint.Zero) UserInput.DestroyWindow(_rawWindow);
-        _rawWindow = nint.Zero;
-        if (_rawBuffer != nint.Zero) Marshal.FreeHGlobal(_rawBuffer);
-        _rawBuffer = nint.Zero;
-        Volatile.Write(ref _started, 0);
+        finally
+        {
+            Volatile.Write(ref _running, 0);
+            Interlocked.Exchange(ref _stopRequested, 1);
+            try
+            {
+                if (_testHooks is not null) { if (initializationAttempted) _testHooks.Cleanup(); }
+                else
+                {
+                    if (_keyboardHook != 0) UserInput.UnhookWindowsHookEx(_keyboardHook);
+                    if (_mouseHook != 0) UserInput.UnhookWindowsHookEx(_mouseHook);
+                    if (_rawWindow != 0) UserInput.DestroyWindow(_rawWindow);
+                    if (instance != 0) UnregisterClass(_rawClassName, instance);
+                }
+            }
+            catch (Exception ex) { FailureReason ??= ex.Message; _ = AppLogger.ErrorAsync("Input hook cleanup failed", ex); }
+            finally
+            {
+                _keyboardHook = _mouseHook = _rawWindow = 0;
+                if (_rawBuffer != 0) Marshal.FreeHGlobal(_rawBuffer);
+                _rawBuffer = 0;
+                // Every intercepted down gets an up, including input held during stop/share toggles.
+                foreach (var key in _forwardedKeys.Values) _keys.Writer.TryWrite(key with { IsDown = false });
+                foreach (var down in _forwardedButtons) _mouse.Writer.TryWrite(new MouseInput(0, 0, ButtonUp(down), 0));
+                _forwardedKeys.Clear();
+                _forwardedButtons.Clear();
+                _keys.Writer.TryComplete();
+                _mouse.Writer.TryComplete();
+                _ready.TrySetResult(new(false, FailureReason ?? "输入接管已取消。"));
+                _ = FinishAsync(pump);
+            }
+        }
+    }
+
+    private async Task FinishAsync(Task pump)
+    {
+        try { await pump.ConfigureAwait(false); _completion.TrySetResult(); }
+        catch (Exception ex) { _completion.TrySetException(ex); }
     }
 
     /// 鼠标位移改由原始输入提供。注册到一块消息窗口上，RIDEV_INPUTSINK 保证程序在后台也收得到。
     private void StartRawMouse(nint instance)
     {
-        var className = "DeskHoper.RawInput";
+        var className = _rawClassName;
         var classEx = new UserInput.WndClassEx
         {
             cbSize = (uint)Marshal.SizeOf<UserInput.WndClassEx>(),
@@ -103,17 +182,11 @@ public sealed class InputForwarder : IDisposable
             hInstance = instance,
             lpszClassName = className,
         };
-        if (UserInput.RegisterClassEx(ref classEx) == 0 && Marshal.GetLastWin32Error() != 141)   // 141 = 类已注册过
-        {
-            _ = AppLogger.ErrorAsync("Raw input window class could not be registered", new InvalidOperationException($"RegisterClassEx 失败，错误码 {Marshal.GetLastWin32Error()}。"));
-            return;
-        }
+        if (UserInput.RegisterClassEx(ref classEx) == 0 && Marshal.GetLastWin32Error() != 1410)   // 1410 = 类已注册过
+            throw new InvalidOperationException($"原始鼠标窗口类注册失败，错误码 {Marshal.GetLastWin32Error()}。");
         _rawWindow = UserInput.CreateWindowEx(0, className, null, 0, 0, 0, 0, 0, UserInput.HwndMessage, nint.Zero, instance, nint.Zero);
         if (_rawWindow == nint.Zero)
-        {
-            _ = AppLogger.ErrorAsync("Raw input window could not be created", new InvalidOperationException($"CreateWindowEx 失败，错误码 {Marshal.GetLastWin32Error()}。"));
-            return;
-        }
+            throw new InvalidOperationException($"原始鼠标窗口创建失败，错误码 {Marshal.GetLastWin32Error()}。");
         var device = new UserInput.RawInputDevice
         {
             usagePage = UserInput.UsagePageGeneric,
@@ -122,7 +195,7 @@ public sealed class InputForwarder : IDisposable
             window = _rawWindow,
         };
         if (!UserInput.RegisterRawInputDevices([device], 1, (uint)Marshal.SizeOf<UserInput.RawInputDevice>()))
-            _ = AppLogger.ErrorAsync("Raw mouse could not be registered", new InvalidOperationException($"RegisterRawInputDevices 失败，错误码 {Marshal.GetLastWin32Error()}。"));
+            throw new InvalidOperationException($"原始鼠标注册失败，错误码 {Marshal.GetLastWin32Error()}。");
     }
 
     private nint RawWindowProc(nint hwnd, uint message, nint wParam, nint lParam)
@@ -130,15 +203,16 @@ public sealed class InputForwarder : IDisposable
 
     private nint ReadRawMouse(nint header)
     {
+        if (!IsRunning || Volatile.Read(ref _stopRequested) != 0) return 0;
         uint size = 0;
         if (UserInput.GetRawInputData(header, UserInput.RidInput, nint.Zero, ref size, UserInput.RawInputHeaderSize) == 0xFFFFFFFF) return 0;
         // 比预想的大就当没看见：平板、触摸板、摇杆的载荷结构不一样，硬解析会读到别的东西上去。
-        if (size == 0 || size > RawBufferBytes) return 0;
+        if (size < UserInput.RawMouseExtraInfoOffset + sizeof(uint) || size > RawBufferBytes) return 0;
         if (UserInput.GetRawInputData(header, UserInput.RidInput, _rawBuffer, ref size, UserInput.RawInputHeaderSize) == 0xFFFFFFFF) return 0;
         if (Marshal.ReadInt32(_rawBuffer, 0) != 0) return 0;   // RAWINPUTHEADER.type，0 才是鼠标
         // 本机注入出去的移动同样会变成原始输入。两台实例同机跑、或者哪台两边都开了转发时，
         // 不认这个标记就会把自己发的再发一遍，光标直接失控。
-        if (Marshal.ReadIntPtr(_rawBuffer, UserInput.RawMouseExtraInfoOffset) == UserInput.InputEvent.InjectTag) return 0;
+        if (Marshal.ReadInt32(_rawBuffer, UserInput.RawMouseExtraInfoOffset) == UserInput.InputEvent.InjectTag) return 0;
         if (((ushort)Marshal.ReadInt16(_rawBuffer, UserInput.RawMouseFlagsOffset) & UserInput.MouseMoveAbsolute) != 0) return 0;   // 远程桌面/平板给的是绝对坐标，不是设备位移
         var dx = Marshal.ReadInt32(_rawBuffer, UserInput.RawMouseLastXOffset);
         var dy = Marshal.ReadInt32(_rawBuffer, UserInput.RawMouseLastYOffset);
@@ -146,23 +220,23 @@ public sealed class InputForwarder : IDisposable
         return 0;
     }
 
-    private Task PumpChannelsAsync(CancellationToken token) => Task.WhenAll(PumpKeysAsync(token), PumpMouseAsync(token));
+    private Task PumpChannelsAsync() => Task.WhenAll(PumpKeysAsync(), PumpMouseAsync());
 
-    private async Task PumpKeysAsync(CancellationToken token)
+    private async Task PumpKeysAsync()
     {
         try
         {
-            while (await _keys.Reader.WaitToReadAsync(token))
+            while (await _keys.Reader.WaitToReadAsync())
                 while (_keys.Reader.TryRead(out var key)) await _sendKeyboard(key);
         }
-        catch (OperationCanceledException) { }
+        catch (Exception ex) { FailureReason = ex.Message; Dispose(); _ = AppLogger.ErrorAsync("Input forwarding stopped after send failure", ex); }
     }
 
-    private async Task PumpMouseAsync(CancellationToken token)
+    private async Task PumpMouseAsync()
     {
         try
         {
-            while (await _mouse.Reader.WaitToReadAsync(token))
+            while (await _mouse.Reader.WaitToReadAsync())
             {
                 int dx = 0, dy = 0, wheel = 0;
                 while (_mouse.Reader.TryRead(out var item))
@@ -182,7 +256,7 @@ public sealed class InputForwarder : IDisposable
                 if (dx != 0 || dy != 0 || wheel != 0) await SendMouseFrameAsync(dx, dy, wheel);
             }
         }
-        catch (OperationCanceledException) { }
+        catch (Exception ex) { FailureReason = ex.Message; Dispose(); _ = AppLogger.ErrorAsync("Input forwarding stopped after send failure", ex); }
     }
 
     private Task SendMouseFrameAsync(int dx, int dy, int wheel)
@@ -190,8 +264,9 @@ public sealed class InputForwarder : IDisposable
 
     private nint KeyboardCallback(int code, nint wParam, nint lParam)
     {
-        if (code < 0) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+        if (code < 0 || !IsRunning || Volatile.Read(ref _stopRequested) != 0) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
         var data = Marshal.PtrToStructure<KeyboardHookData>(lParam);
+        if (IsInjectedKeyboard(data.flags)) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
         var message = (int)wParam;
         var isDown = message is UserInput.WmKeyDown or UserInput.WmSysKeyDown;
         var isUp = message is UserInput.WmKeyUp or UserInput.WmSysKeyUp;
@@ -202,20 +277,28 @@ public sealed class InputForwarder : IDisposable
         }
         if (!isDown && !isUp) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
         // 没勾"共享键盘"就完全不碰键盘：既不转发也不屏蔽，本机照常打字。
-        if (!_shareKeyboard()) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
-        _keys.Writer.TryWrite(new KeyboardInput(isDown, (data.flags & UserInput.LlwkhfExtended) != 0, (ushort)data.vkCode, (ushort)data.scanCode));
+        var vk = (ushort)data.vkCode;
+        if (!_shareKeyboard() && !_forwardedKeys.ContainsKey(vk)) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+        var key = new KeyboardInput(isDown, (data.flags & UserInput.LlwkhfExtended) != 0, vk, (ushort)data.scanCode);
+        if (!_keys.Writer.TryWrite(key)) return UserInput.CallNextHookEx(_keyboardHook, code, wParam, lParam);
+        if (isDown) _forwardedKeys[vk] = key;
+        else _forwardedKeys.Remove(vk);
         return 1;
     }
 
     private nint MouseCallback(int code, nint wParam, nint lParam)
     {
-        if (code < 0) return UserInput.CallNextHookEx(_mouseHook, code, wParam, lParam);
+        if (code < 0 || !IsRunning || Volatile.Read(ref _stopRequested) != 0) return UserInput.CallNextHookEx(_mouseHook, code, wParam, lParam);
         var data = Marshal.PtrToStructure<MouseHookData>(lParam);
         // 被控端注入回来的输入钩子同样看得见。同机跑两个实例时不认这个标记就会无限回环。
         if ((data.flags & LlmhfInjected) != 0) return UserInput.CallNextHookEx(_mouseHook, code, wParam, lParam);
         // 和键盘同理：没勾"共享鼠标"就不拦也不发。
-        if (!_shareMouse()) return UserInput.CallNextHookEx(_mouseHook, code, wParam, lParam);
         var message = (int)wParam;
+        var buttonFlags = ButtonFlags(message);
+        var pairedDown = buttonFlags switch { UserInput.MouseEventfLeftUp => UserInput.MouseEventfLeftDown,
+            UserInput.MouseEventfRightUp => UserInput.MouseEventfRightDown,
+            UserInput.MouseEventfMiddleUp => UserInput.MouseEventfMiddleDown, _ => 0u };
+        if (!_shareMouse() && !_forwardedButtons.Contains(pairedDown)) return UserInput.CallNextHookEx(_mouseHook, code, wParam, lParam);
         switch (message)
         {
             case UserInput.WmMouseMove:
@@ -230,7 +313,10 @@ public sealed class InputForwarder : IDisposable
             case UserInput.WmRButtonUp:
             case UserInput.WmMButtonDown:
             case UserInput.WmMButtonUp:
-                _mouse.Writer.TryWrite(new MouseInput(0, 0, ButtonFlags(message), 0));
+                if (!_mouse.Writer.TryWrite(new MouseInput(0, 0, buttonFlags, 0)))
+                    return UserInput.CallNextHookEx(_mouseHook, code, wParam, lParam);
+                if (pairedDown != 0) _forwardedButtons.Remove(pairedDown);
+                else _forwardedButtons.Add(buttonFlags);
                 return 1;
             default:
                 return UserInput.CallNextHookEx(_mouseHook, code, wParam, lParam);
@@ -244,19 +330,42 @@ public sealed class InputForwarder : IDisposable
         UserInput.WmRButtonDown => UserInput.MouseEventfRightDown,
         UserInput.WmRButtonUp => UserInput.MouseEventfRightUp,
         UserInput.WmMButtonDown => UserInput.MouseEventfMiddleDown,
-        _ => UserInput.MouseEventfMiddleUp
+        UserInput.WmMButtonUp => UserInput.MouseEventfMiddleUp,
+        _ => 0
     };
 
     private static bool IsControlDown => (UserInput.GetAsyncKeyState(VkControl) & 0x8000) != 0;
     private static bool IsAltDown => (UserInput.GetAsyncKeyState(VkMenu) & 0x8000) != 0;
 
+    internal static bool IsInjectedKeyboard(uint flags) => (flags & 0x10) != 0;
+    private static uint ButtonUp(uint down) => down switch
+    {
+        UserInput.MouseEventfLeftDown => UserInput.MouseEventfLeftUp,
+        UserInput.MouseEventfRightDown => UserInput.MouseEventfRightUp,
+        _ => UserInput.MouseEventfMiddleUp
+    };
+
+    public Task StopAsync()
+    {
+        Dispose();
+        return Completion;
+    }
+
     public void Dispose()
     {
-        _cancellation.Cancel();
-        _keys.Writer.TryComplete();
-        _mouse.Writer.TryComplete();
-        if (_win32ThreadId != 0) PostThreadMessage(_win32ThreadId, WmQuit, 0, 0);
-        Volatile.Write(ref _started, 0);
+        lock (_startGate)
+        {
+            if (Interlocked.Exchange(ref _stopRequested, 1) != 0) return;
+            if (_started == 0)
+            {
+                _keys.Writer.TryComplete();
+                _mouse.Writer.TryComplete();
+                _ready.TrySetResult(new(false, "输入接管已取消。"));
+                _completion.TrySetResult();
+            }
+        }
+        if (_testHooks is not null) _testHooks.RequestStop?.Invoke();
+        else if (_win32ThreadId != 0) PostThreadMessage(_win32ThreadId, WmQuit, 0, 0);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -292,6 +401,12 @@ public sealed class InputForwarder : IDisposable
         public int ptY;
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool UnregisterClass(string className, nint instance);
+
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW")]
+    private static extern bool PeekMessage(out Msg message, nint hwnd, uint min, uint max, uint remove);
+
     [DllImport("user32.dll", EntryPoint = "GetMessageW")]
     private static extern int GetMessage(out Msg message, nint hwnd, uint filterMin, uint filterMax);
 
@@ -307,3 +422,6 @@ public sealed class InputForwarder : IDisposable
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 }
+
+public readonly record struct InputStartupResult(bool Success, string? Error);
+internal sealed record InputHookCallbacks(Action Initialize, Action MessageLoop, Action Cleanup, Action? RequestStop = null);

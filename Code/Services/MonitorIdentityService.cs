@@ -11,7 +11,15 @@ public sealed class MonitorIdentityService
     private readonly HashSet<string> _unresolvedPaths = new(StringComparer.OrdinalIgnoreCase);
     private bool _cacheLoaded;
     private bool _refreshedAfterMiss;
-    public void BeginScan() => _refreshedAfterMiss = false;
+    private DateTimeOffset _nextMissRetry;
+    public void BeginScan()
+    {
+        _refreshedAfterMiss = false;
+        if (DateTimeOffset.UtcNow < _nextMissRetry) return;
+        // 热插拔时 WMI 可能晚于显示路径就绪，失败身份不能永久负缓存。
+        _unresolvedPaths.Clear();
+        _nextMissRetry = DateTimeOffset.UtcNow.AddSeconds(10);
+    }
     public MonitorHardwareIdentity? TryGetIdentity(string windowsDisplayName)
     {
         try
@@ -61,7 +69,11 @@ public sealed class MonitorIdentityService
         _ = AppLogger.PerfAsync($"WMI identity query totalMs={stopwatch.ElapsedMilliseconds} records={_identityCache.Count}");
     }
 
-    private static string? TryGetTargetDevicePath(string windowsDisplayName)
+    private static string? TryGetTargetDevicePath(string windowsDisplayName) => TryGetTargetInfo(windowsDisplayName)?.MonitorDevicePath;
+
+    internal static bool IsInternalDisplay(string windowsDisplayName) => TryGetTargetInfo(windowsDisplayName)?.OutputTechnology is 0x80000000 or 11 or 13;
+
+    private static DisplayConfig.TargetDeviceName? TryGetTargetInfo(string windowsDisplayName)
     {
         if (DisplayConfig.GetDisplayConfigBufferSizes(DisplayConfig.QueryOnlyActivePaths, out var pathCount, out var modeCount) != 0) return null;
         var paths = new DisplayConfig.PathInfo[pathCount];
@@ -81,7 +93,7 @@ public sealed class MonitorIdentityService
                 MonitorFriendlyDeviceName = string.Empty,
                 MonitorDevicePath = string.Empty
             };
-            return DisplayConfig.DisplayConfigGetDeviceInfo(ref target) == 0 ? target.MonitorDevicePath : null;
+            return DisplayConfig.DisplayConfigGetDeviceInfo(ref target) == 0 ? target : null;
         }
         return null;
     }

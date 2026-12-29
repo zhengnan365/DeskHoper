@@ -1,109 +1,231 @@
 using System.Collections.Specialized;
-using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using MonitorSwitch.Native;
 
 namespace MonitorSwitch.Services;
 
-/// 本机剪贴板的“看”和“写”。只在 UI 线程使用（WPF 剪贴板要求 STA）。
+/// WPF clipboard access stays on the STA dispatcher; retries yield the UI thread.
 public sealed class ClipboardService : IDisposable
 {
     private readonly HwndSource _source;
-    private string? _lastKnownText;
+    private readonly ClipboardCoordinator _coordinator;
+    private int _disposed;
+    private long _remoteSessionVersion;
+    private readonly object _remoteSessionGate = new();
+    public long RemoteSessionVersion => Volatile.Read(ref _remoteSessionVersion);
+
+    /// Callable from the network thread: invalidate retries and dispatcher callbacks from the old connection.
+    public void CancelPendingRemoteWrites()
+    {
+        lock (_remoteSessionGate)
+        {
+            Interlocked.Increment(ref _remoteSessionVersion);
+            _coordinator.CancelPendingOperations();
+        }
+    }
 
     public ClipboardService(HwndSource source)
     {
         _source = source;
+        _coordinator = new ClipboardCoordinator(ReadText, GetClipboardSequenceNumber,
+            text => Clipboard.SetText(text), paths =>
+            {
+                var collection = new StringCollection();
+                collection.AddRange(paths.ToArray());
+                Clipboard.SetFileDropList(collection);
+            });
+        _coordinator.LocalTextChanged += text => LocalTextChanged?.Invoke(text);
+        _coordinator.Rejected += text => TextRejected?.Invoke(text);
         source.AddHook(WndProc);
         User32.AddClipboardFormatListener(source.Handle);
     }
 
     public event Action<string>? LocalTextChanged;
     public event Action<string>? TextRejected;
-
     private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
         if (msg == User32.WmClipboardUpdate) HandleClipboardUpdate();
         return nint.Zero;
     }
 
-    /// 刚连上时把本机当前剪贴板当作“已知内容”，避免一建立连接就把上一次的旧内容互推一遍。
-    public void CaptureBaseline()
+    public void CaptureBaseline() => Observe(CaptureBaselineAsync());
+    public void HandleClipboardUpdate() => Observe(HandleClipboardUpdateAsync());
+    public void ApplyRemoteText(string text) => Observe(ApplyRemoteTextAsync(text));
+    public void ApplyRemoteFiles(IReadOnlyList<string> paths) => Observe(ApplyRemoteFilesAsync(paths));
+    public Task CaptureBaselineAsync() => OnDispatcher(() => _coordinator.ReadLocalAsync(true));
+    public Task HandleClipboardUpdateAsync() => OnDispatcher(() => _coordinator.ReadLocalAsync(false));
+    public Task ApplyRemoteTextAsync(string text)
     {
-        _lastKnownText = ReadText();
-    }
-
-    public void HandleClipboardUpdate()
-    {
-        // 只跟文本：本机复制文件不再自动发给对面，那会让"自己拷个文件"变成一次误发。
-        // 对面传来的文件仍然会写进本机剪贴板，所以过去之后能直接粘。
-        var text = ReadText();
-        if (!ClipboardSyncPolicy.HasChanged(text, _lastKnownText)) return;
-        _lastKnownText = text;
-        if (ClipboardSyncPolicy.IsTooLong(text))
+        var session = RemoteSessionVersion;
+        return OnDispatcher(() =>
         {
-            TextRejected?.Invoke($"剪贴板内容超过 {ClipboardSyncPolicy.MaxTextLength / 1024} KB，没有同步。");
-            return;
-        }
-        LocalTextChanged?.Invoke(text!);
+            lock (_remoteSessionGate)
+                return session == RemoteSessionVersion ? _coordinator.ApplyRemoteTextAsync(text) : Task.CompletedTask;
+        });
     }
-
-    public void ApplyRemoteText(string text)
+    public Task ApplyRemoteFilesAsync(IReadOnlyList<string> paths)
     {
-        _lastKnownText = text;
-        if (!ClipboardSyncPolicy.HasChanged(ReadText(), text))
+        var session = RemoteSessionVersion;
+        return OnDispatcher(() =>
         {
-            _ = AppLogger.InfoAsync($"Clipboard from peer already present, skipped write ({text.Length} chars)");
-            return;
-        }
-        SetWithRetry(() => Clipboard.SetText(text), "写入剪贴板失败");
+            lock (_remoteSessionGate)
+                return session == RemoteSessionVersion ? _coordinator.ApplyRemoteFilesAsync(paths) : Task.CompletedTask;
+        });
     }
 
-    public void ApplyRemoteFiles(IReadOnlyList<string> paths)
+    private Task OnDispatcher(Func<Task> operation)
     {
-        _lastKnownText = null;
-        var collection = new StringCollection();
-        collection.AddRange(paths.ToArray());
-        SetWithRetry(() => Clipboard.SetFileDropList(collection), "写入剪贴板文件列表失败");
+        if (Volatile.Read(ref _disposed) != 0 || _source.Dispatcher.HasShutdownStarted) return Task.CompletedTask;
+        return _source.Dispatcher.CheckAccess() ? operation() : _source.Dispatcher.InvokeAsync(operation).Task.Unwrap();
     }
 
-    /// 剪贴板是全局互斥资源，别的进程正打开时 OpenClipboard 会直接抛 CLIPBRD_E_CANT_OPEN。
-    /// 这里必须在 UI 线程上调用，所以重试次数和间隔要克制：太短会偶发同步不上，太长会卡住界面。
-    private const int WriteAttempts = 12;
-    private const int WriteRetryDelayMs = 80;
-
-    private void SetWithRetry(Action set, string failureMessage)
+    private static async void Observe(Task task)
     {
-        for (var attempt = 1; ; attempt++)
-        {
-            try { set(); return; }
-            catch (Exception ex)
-            {
-                if (attempt >= WriteAttempts)
-                {
-                    _ = AppLogger.ErrorAsync($"{failureMessage}（已重试 {attempt} 次）", ex);
-                    TextRejected?.Invoke("剪贴板正被其他程序占用，这次没有同步过去。");
-                    return;
-                }
-                Thread.Sleep(WriteRetryDelayMs);
-            }
-        }
+        try { await task; }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { await AppLogger.ErrorAsync("Clipboard operation failed", ex); }
     }
 
-    private static string? ReadText()
+    private static ClipboardRead ReadText()
     {
-        try { return Clipboard.ContainsText() ? Clipboard.GetText() : null; }
-        catch (Exception ex)
-        {
-            _ = AppLogger.ErrorAsync("读取剪贴板失败", ex);
-            return null;
-        }
+        try { return new(true, Clipboard.ContainsText() ? Clipboard.GetText() : null); }
+        catch { return new(false, null); }
     }
 
     public void Dispose()
     {
-        User32.RemoveClipboardFormatListener(_source.Handle);
-        _source.RemoveHook(WndProc);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Interlocked.Increment(ref _remoteSessionVersion);
+        _coordinator.Dispose();
+        void Remove()
+        {
+            User32.RemoveClipboardFormatListener(_source.Handle);
+            _source.RemoveHook(WndProc);
+        }
+        if (_source.Dispatcher.CheckAccess()) Remove();
+        else if (!_source.Dispatcher.HasShutdownStarted) _source.Dispatcher.Invoke(Remove);
+    }
+
+    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+}
+
+internal readonly record struct ClipboardRead(bool Success, string? Text);
+
+/// UI-independent retry/state core. Tests supply an in-memory clipboard and a controllable delay.
+internal sealed class ClipboardCoordinator : IDisposable
+{
+    private readonly Func<ClipboardRead> _read;
+    private readonly Func<uint> _sequence;
+    private readonly Action<string> _setText;
+    private readonly Action<IReadOnlyList<string>> _setFiles;
+    private readonly Func<CancellationToken, Task> _delay;
+    private readonly CancellationTokenSource _lifetime = new();
+    private string? _lastKnownText;
+    private long _generation;
+    private readonly object _writeGate = new();
+    private bool _writingRemote;
+    private int _disposed;
+    private const int Attempts = 12;
+
+    internal ClipboardCoordinator(Func<ClipboardRead> read, Func<uint> sequence, Action<string> setText,
+        Action<IReadOnlyList<string>> setFiles, Func<CancellationToken, Task>? delay = null)
+    {
+        _read = read; _sequence = sequence; _setText = setText; _setFiles = setFiles;
+        _delay = delay ?? (token => Task.Delay(80, token));
+    }
+    internal event Action<string>? LocalTextChanged;
+    internal event Action<string>? Rejected;
+    private bool Current(long generation) => Volatile.Read(ref _disposed) == 0 && generation == Volatile.Read(ref _generation);
+    internal void CancelPendingOperations() { lock (_writeGate) Interlocked.Increment(ref _generation); }
+
+    internal async Task ReadLocalAsync(bool baseline)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        // Clipboard APIs may pump Windows messages during a write. Defer its notification until
+        // the successful write has established the echo-suppression baseline.
+        if (_writingRemote) await Task.Yield();
+        if (Volatile.Read(ref _disposed) != 0) return;
+        var generation = Interlocked.Increment(ref _generation);
+        var result = await ReadWithRetryAsync(generation);
+        if (!Current(generation) || !result.Success) return;
+        var changed = ClipboardSyncPolicy.HasChanged(result.Text, _lastKnownText);
+        _lastKnownText = result.Text; // A successful empty clipboard clears the baseline; a failed read never does.
+        if (baseline || !changed) return;
+        if (ClipboardSyncPolicy.IsTooLong(result.Text))
+            Rejected?.Invoke($"剪贴板内容超过 {ClipboardSyncPolicy.MaxTextLength / 1024} KB，没有同步。");
+        else LocalTextChanged?.Invoke(result.Text!);
+    }
+
+    internal Task ApplyRemoteTextAsync(string text) => WriteRemoteAsync(text, () => _setText(text));
+    internal Task ApplyRemoteFilesAsync(IReadOnlyList<string> paths) => WriteRemoteAsync(null, () => _setFiles(paths));
+
+    private async Task WriteRemoteAsync(string? remoteText, Action write)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        var generation = Interlocked.Increment(ref _generation);
+        var sequence = _sequence();
+        // A local copy made while we wait for the clipboard lock takes precedence over this remote value.
+        var existing = await ReadWithRetryAsync(generation);
+        if (!Current(generation) || !existing.Success) return;
+        if (_sequence() != sequence) { await ReadLocalAsync(false); return; }
+        if (remoteText != null && string.Equals(existing.Text, remoteText, StringComparison.Ordinal))
+        {
+            _lastKnownText = remoteText;
+            return;
+        }
+        for (var attempt = 0; attempt < Attempts && Current(generation); attempt++)
+        {
+            if (_sequence() != sequence) { await ReadLocalAsync(false); return; }
+            try
+            {
+                lock (_writeGate)
+                {
+                    if (!Current(generation)) return;
+                    _writingRemote = true;
+                    try { write(); }
+                    finally { _writingRemote = false; }
+                    _lastKnownText = remoteText; // Suppress the notification only after a successful write.
+                }
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (attempt == Attempts - 1)
+                {
+                    _ = AppLogger.ErrorAsync("Clipboard write retries exhausted", ex);
+                    Rejected?.Invoke("剪贴板正被其他程序占用，这次没有同步过去。");
+                    return;
+                }
+            }
+            if (!await DelayAsync()) return;
+        }
+    }
+
+    private async Task<ClipboardRead> ReadWithRetryAsync(long generation)
+    {
+        for (var attempt = 0; attempt < Attempts && Current(generation); attempt++)
+        {
+            var result = _read();
+            if (result.Success) return result;
+            if (attempt < Attempts - 1 && !await DelayAsync()) return default;
+        }
+        if (Current(generation)) Rejected?.Invoke("剪贴板正被其他程序占用，暂时无法读取。");
+        return default;
+    }
+
+    private async Task<bool> DelayAsync()
+    {
+        try { await _delay(_lifetime.Token); return !_lifetime.IsCancellationRequested; }
+        catch (OperationCanceledException) { return false; }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Interlocked.Increment(ref _generation);
+        _lifetime.Cancel();
+        // Active retry continuations still inspect the token; CTS is reclaimed with this coordinator.
     }
 }

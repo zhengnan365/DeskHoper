@@ -7,6 +7,7 @@ public sealed record PeerSettings
     public List<PinnedPeer> PinnedPeers { get; init; } = [];
     public bool AutoReconnect { get; init; } = true;
     public string? LastPeerHost { get; init; }
+    public int? LastPeerPort { get; init; }
     public bool AutoAcceptFiles { get; init; }
     /// 留空表示用默认目录。改目录不需要重开程序，PeerLink 会立刻用新值。
     public string? ReceiveDirectory { get; init; }

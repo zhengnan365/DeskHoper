@@ -23,8 +23,10 @@ public partial class MainWindow : Window
     private readonly List<string> _monitorOrder = [];
     private int _statusVersion;
     private readonly SettingsService _appSettings = new();
+    private readonly MonitorPreferencesService _monitorPreferences = new();
     private TrayService? _tray;
     private bool _exitRequested;
+    private bool _diagnosticsOpen;
     // 关闭行为在启动时读进内存：OnClosing 里绝对不能 await，
     // WPF 是在处理器同步返回后才看 e.Cancel 的，一 await 就等于放行了这次关闭。
     private bool _closeActionDecided;
@@ -32,22 +34,74 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _pairingTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _inputStatsTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _transferTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
-    private readonly DispatcherTimer _inputProbeTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(10) };
+    private readonly DispatcherTimer _inputProbeTick = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+    private HwndSource? _displayEventSource;
     public string DisplayStatusText { get => (string)GetValue(DisplayStatusTextProperty); private set => SetValue(DisplayStatusTextProperty, value); }
-    public MainWindow() { InitializeComponent(); _viewModel = new MainViewModel(new MonitorIdentifyPresenter()); DataContext = _viewModel; DisplayStatusText = _viewModel.CurrentStatusText; _viewModel.PropertyChanged += ViewModel_PropertyChanged; Loaded += async (_, _) => { await _viewModel.RefreshAsync(); ConfigureMonitorView(); await _viewModel.StartPeerIfNeededAsync(); await _viewModel.LoadPeerStateAsync(); }; SourceInitialized += OnSourceInitialized; Closing += OnClosing; Loaded += async (_, _) => { var app = await new SettingsService().LoadAsync(); _closeActionDecided = app.CloseActionDecided; _closeHidesToTray = app.MinimizeToTrayOnClose; _viewModel.ApplyKeepDisplayAwake(app.KeepDisplayAwake); _tray ??= new TrayService(ShowFromTray, ExitFromTray, () => _viewModel.DesktopSwitchCommand.Execute(null), () => _viewModel.LaptopSwitchCommand.Execute(null)); }; }
+    public MainWindow()
+    {
+        InitializeComponent();
+        StatusDetailsPopup.CustomPopupPlacementCallback = (popupSize, targetSize, _) =>
+            [new System.Windows.Controls.Primitives.CustomPopupPlacement(
+                new Point(targetSize.Width - popupSize.Width, targetSize.Height),
+                System.Windows.Controls.Primitives.PopupPrimaryAxis.Vertical)];
+        // Keep the two-monitor layout at a stable height; smaller work areas retain scrolling.
+        Height = Math.Min(Height, Math.Max(420, SystemParameters.WorkArea.Height - 24));
+        MinHeight = MaxHeight = Height;
+        MaxWidth = Math.Max(480, SystemParameters.WorkArea.Width - 24);
+        _viewModel = new MainViewModel(new MonitorIdentifyPresenter());
+        DataContext = _viewModel;
+        DisplayStatusText = _viewModel.CurrentStatusText;
+        _viewModel.PropertyChanged += ViewModel_PropertyChanged;
+        Loaded += async (_, _) =>
+        {
+            try
+            {
+                _monitorOrder.AddRange(await _monitorPreferences.GetOrderAsync());
+                var app = await _appSettings.LoadAsync();
+                _closeActionDecided = app.CloseActionDecided;
+                _closeHidesToTray = app.MinimizeToTrayOnClose;
+                _viewModel.ApplyKeepDisplayAwake(app.KeepDisplayAwake);
+                _tray ??= new TrayService(ShowFromTray, ExitFromTray, () => _viewModel.DesktopSwitchCommand.Execute(null), () => _viewModel.LaptopSwitchCommand.Execute(null), () => RestoreFromTray(() => Diagnostics_Click(this, new RoutedEventArgs())));
+                await _viewModel.RefreshAsync();
+                ConfigureMonitorView();
+                await _viewModel.LoadPeerStateAsync();
+                await _viewModel.StartPeerIfNeededAsync();
+            }
+            catch (Exception ex) { _viewModel.ReportStatus($"初始化失败：{ex.Message}"); await AppLogger.ErrorAsync("Window initialization failed", ex); }
+        };
+        SourceInitialized += OnSourceInitialized;
+        Closing += OnClosing;
+        PreviewMouseLeftButtonDown += (_, _) => _draggedMonitor = null;
+    }
+    private void StatusDetails_Opened(object? sender, EventArgs e)
+    {
+        if (StatusDetailsPopup.Child is UIElement content) content.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+    }
+
+    private void StatusDetails_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        CurrentStatusButton.IsChecked = false;
+        CurrentStatusButton.Focus();
+        e.Handled = true;
+    }
+
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         var source = (HwndSource)PresentationSource.FromVisual(this)!;
+        _displayEventSource = source;
+        source.AddHook(DisplayEventHook);
         _hotkeys = new HotkeyService(source);
-        _hotkeys.Register(HotkeyService.ModifierKeys.Control | HotkeyService.ModifierKeys.Alt, 0x31, () => _viewModel.DesktopSwitchCommand.Execute(null), out _);
-        _hotkeys.Register(HotkeyService.ModifierKeys.Control | HotkeyService.ModifierKeys.Alt, 0x32, () => _viewModel.LaptopSwitchCommand.Execute(null), out _);
+        RegisterSwitchHotkey(0x31, "Ctrl+Alt+1", () => _viewModel.DesktopSwitchCommand.Execute(null));
+        RegisterSwitchHotkey(0x32, "Ctrl+Alt+2", () => _viewModel.LaptopSwitchCommand.Execute(null));
         _clipboard = new ClipboardService(source);
         _clipboard.LocalTextChanged += text => _ = _viewModel.SendClipboardTextAsync(text);
         _clipboard.TextRejected += message => _viewModel.ReportStatus(message);
         // 对端内容来自后台线程。这里不用 Progress<T>：它在 SourceInitialized 阶段抓到的同步上下文不可靠，
         // 实测回调会被静默丢掉；显式切回 Dispatcher 才保证在 UI 线程上执行。
-        _viewModel.RemoteClipboardTextHandler = text => _ = Dispatcher.InvokeAsync(() => _clipboard?.ApplyRemoteText(text));
-        _viewModel.RemoteClipboardFilesHandler = paths => _ = Dispatcher.InvokeAsync(() => _clipboard?.ApplyRemoteFiles(paths));
+        _viewModel.RemoteClipboardTextHandler = text => _clipboard?.ApplyRemoteText(text);
+        _viewModel.RemoteClipboardFilesHandler = paths => _clipboard?.ApplyRemoteFiles(paths);
+        _viewModel.PeerDisconnected += () => _clipboard?.CancelPendingRemoteWrites();
         _viewModel.PeersDiscoveredHandler = peers => _ = Dispatcher.InvokeAsync(() => _viewModel.ApplyDiscoveredPeers(peers));
         _viewModel.PeerOfferHandler = offer => Dispatcher.InvokeAsync(() => AskFileOffer(offer)).Task;
         _viewModel.PeerConnected += () => _clipboard.CaptureBaseline();
@@ -57,10 +111,48 @@ public partial class MainWindow : Window
         // 只有停在这一页时才刷数字，离开就别白烧定时器。
         _inputStatsTick.Tick += (_, _) => { if (_viewModel.ActiveSection == AppSection.KeyboardMouse) _viewModel.RefreshInputStats(); };
         _inputStatsTick.Start();
-        // 输入源读不出来时自动补读；连续几轮还不行就整表重扫，把 Windows 重新枚举后作废的
-        // DDC 句柄重建回来。健康状态下一跳都不碰 DDC，不会白烧。
+        // 每秒只检查是否到期；插线后的有限次数扫描及未知输入每十秒补读由 VM 调度。
         _inputProbeTick.Tick += (_, _) => { _ = _viewModel.AutoRefreshUnknownInputsAsync(); _viewModel.RefreshKeepDisplayAwake(); };
         _inputProbeTick.Start();
+        _viewModel.ScheduleDisplayRefresh("startup");
+    }
+
+    private void RegisterSwitchHotkey(uint key, string label, Action action)
+    {
+        if (_hotkeys!.Register(HotkeyService.ModifierKeys.Control | HotkeyService.ModifierKeys.Alt, key, action, out _)) return;
+        var message = $"快捷键 {label} 不可用，可能被其他程序占用。仍可使用界面或托盘切换。";
+        _viewModel.ReportStatus(message);
+        _ = AppLogger.InfoAsync(message);
+    }
+
+    private async void Diagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        if (_diagnosticsOpen) return;
+        _diagnosticsOpen = true;
+        try
+        {
+            await using var ddc = new DdcCiService();
+            var settings = new SettingsViewModel(ddc);
+            await ddc.RefreshAsync();
+            await settings.LoadAsync(_viewModel.Monitors.Select(monitor => monitor.Snapshot).ToArray(), _viewModel.Profiles.Select(profile => profile.Profile).ToArray());
+            new SettingsWindow { Owner = this, DataContext = settings }.ShowDialog();
+        }
+        catch (Exception ex) { _viewModel.ReportStatus($"诊断失败：{ex.Message}"); await AppLogger.ErrorAsync("Diagnostics failed", ex); }
+        finally { _diagnosticsOpen = false; }
+    }
+
+    private void EditProfile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement element && element.DataContext is ProfileViewModel profile) ShowProfileEditor(profile);
+    }
+
+    private nint DisplayEventHook(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        // 只接收通知，不拦截系统消息，也不在消息回调里调用 DDC。
+        if (msg == 0x007E) _viewModel.ScheduleDisplayRefresh("WM_DISPLAYCHANGE");
+        else if (msg == 0x0219 && wParam == 0x0007) _viewModel.ScheduleDisplayRefresh("DBT_DEVNODES_CHANGED");
+        else if (msg == 0x0218 && (wParam == 0x0007 || wParam == 0x0012)) _viewModel.ScheduleDisplayRefresh("resume");
+        return 0;
     }
     private bool AskFileOffer(FileOffer offer)
     {
@@ -93,14 +185,31 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog(this) != true) return;
         _ = _viewModel.SetReceiveDirectoryAsync(dialog.FolderName);
     }
-    /// <summary>托盘唤回：藏起来时窗口是 Hide()，这里反过来即可。Topmost 晃一下是为了压过别的窗口抢前台。</summary>
+    /// <summary>先结束托盘消息，再由WPF线程恢复窗口和安排重绘。</summary>
     private void ShowFromTray()
+        => RestoreFromTray(null);
+
+    private void RestoreFromTray(Action? afterRestore)
     {
-        Show();
-        WindowState = WindowState.Normal;
-        Activate();
-        Topmost = true;
-        Topmost = false;
+        if (_exitRequested || Dispatcher.HasShutdownStarted) return;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_exitRequested) return;
+            var previousState = WindowState;
+            CurrentStatusButton.IsChecked = false;
+            Show();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
+            afterRestore?.Invoke();
+            _ = AppLogger.InfoAsync($"Tray restore visible={IsVisible} previousState={previousState} state={WindowState}");
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (_exitRequested || !IsVisible) return;
+                if (Content is UIElement content) content.InvalidateVisual();
+                InvalidateVisual();
+                _ = AppLogger.InfoAsync($"Tray restore redraw requested size={ActualWidth:0}x{ActualHeight:0}");
+            }, DispatcherPriority.Render);
+        }, DispatcherPriority.Normal);
     }
 
     private void ExitFromTray()
@@ -110,35 +219,48 @@ public partial class MainWindow : Window
     }
 
     /// <summary>点关闭到底收托盘还是退出：没定过就问一次，选完记住。返回 false 表示这次关闭作废。</summary>
-    private bool ShouldHideToTray()
+    private CloseChoiceAction ResolveCloseAction()
     {
-        if (_closeActionDecided) return _closeHidesToTray;
+        if (_closeActionDecided) return _closeHidesToTray ? CloseChoiceAction.Tray : CloseChoiceAction.Exit;
         var choice = new CloseChoiceWindow { Owner = this };
         choice.ShowDialog();
-        if (!choice.Answered) return false;
+        if (choice.Action == CloseChoiceAction.Cancel) return CloseChoiceAction.Cancel;
         if (choice.Remember)
         {
             _closeActionDecided = true;
             _closeHidesToTray = choice.ChoseTray;
             _ = SaveCloseActionAsync(choice.ChoseTray);
         }
-        return choice.ChoseTray;
+        return choice.Action;
     }
 
     private async Task SaveCloseActionAsync(bool hideToTray)
     {
-        try { await _appSettings.SaveAsync(await _appSettings.LoadAsync() with { CloseActionDecided = true, MinimizeToTrayOnClose = hideToTray }); }
+        try { await _appSettings.UpdateAsync(settings => settings with { CloseActionDecided = true, MinimizeToTrayOnClose = hideToTray }); }
         catch (Exception ex) { _ = AppLogger.ErrorAsync("Close action could not be saved", ex); }
     }
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
-        if (!_exitRequested && ShouldHideToTray())
+        if (!_exitRequested)
         {
-            e.Cancel = true;
-            Hide();
-            return;
+            var action = ResolveCloseAction();
+            if (action == CloseChoiceAction.Cancel) { e.Cancel = true; return; }
+            if (action == CloseChoiceAction.Tray)
+            {
+                e.Cancel = true;
+                CurrentStatusButton.IsChecked = false;
+                Hide();
+                _ = AppLogger.InfoAsync($"Tray hide state={WindowState}");
+                return;
+            }
         }
+        _inputProbeTick.Stop();
+        _pairingTick.Stop();
+        _inputStatsTick.Stop();
+        _transferTick.Stop();
+        _displayEventSource?.RemoveHook(DisplayEventHook);
+        _displayEventSource = null;
         _tray?.Dispose();
         _tray = null;
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -153,6 +275,9 @@ public partial class MainWindow : Window
     }
     private async void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (!Dispatcher.CheckAccess()) { await Dispatcher.InvokeAsync(() => ViewModel_PropertyChanged(sender, e)); return; }
+        // DDC 从不可读恢复可读时，同一张卡片会被复用，需重新应用列表过滤。
+        if (e.PropertyName == nameof(MainViewModel.IsRefreshing) && !_viewModel.IsRefreshing) ConfigureMonitorView();
         if (e.PropertyName == nameof(MainViewModel.IsPairingCodeShown))
         {
             // 只在配对码真的显示时才走这一秒一次的倒计时，码一过期就自动停下。
@@ -178,8 +303,8 @@ public partial class MainWindow : Window
     }
     private void ShowProfileEditor(ProfileViewModel profile)
     {
-        var editor = new ProfileEditViewModel(profile.Profile, _viewModel.Monitors);
-        if (editor.Rows.Count == 0) { MessageBox.Show(this, "没有可以通过 DDC/CI 控制输入源的显示器。", "无法编辑", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
+        var ordered = _viewModel.Monitors.OrderBy(monitor => { var index = _monitorOrder.IndexOf(monitor.StableId); return index < 0 ? int.MaxValue : index; }).ToArray();
+        var editor = new ProfileEditViewModel(profile.Profile, ordered, () => _viewModel.IdentifyMonitorsCommand.ExecuteAsync());
         if (new ProfileEditWindow { Owner = this, DataContext = editor }.ShowDialog() != true) return;
         _ = _viewModel.SaveProfileAsync(editor.Build());
     }
@@ -241,11 +366,11 @@ public partial class MainWindow : Window
     }
     private void ExternalMonitorFilter(object sender, FilterEventArgs e)
     {
-        e.Accepted = e.Item is MonitorViewModel monitor && monitor.IsDdcSupported;
+        e.Accepted = e.Item is MonitorViewModel monitor && monitor.IsExternal;
     }
     private void ConfigureMonitorView()
     {
-        foreach (var monitor in _viewModel.Monitors)
+        foreach (var monitor in _viewModel.Monitors.Where(monitor => monitor.IsExternal))
             if (!_monitorOrder.Contains(monitor.StableId, StringComparer.Ordinal)) _monitorOrder.Add(monitor.StableId);
         if (FindResource("ExternalMonitorsView") is CollectionViewSource source && source.View is ListCollectionView view)
             view.CustomSort = Comparer<object>.Create((left, right) => _monitorOrder.IndexOf(((MonitorViewModel)left).StableId).CompareTo(_monitorOrder.IndexOf(((MonitorViewModel)right).StableId)));
@@ -258,13 +383,25 @@ public partial class MainWindow : Window
         if (_draggedMonitor is null) { _draggedMonitor = monitor; _monitorDragStart = e.GetPosition(this); }
         var point = e.GetPosition(this);
         if (Math.Abs(point.X - _monitorDragStart.X) > SystemParameters.MinimumHorizontalDragDistance || Math.Abs(point.Y - _monitorDragStart.Y) > SystemParameters.MinimumVerticalDragDistance)
-            DragDrop.DoDragDrop(element, monitor, DragDropEffects.Move);
+        {
+            try { DragDrop.DoDragDrop(element, monitor, DragDropEffects.Move); }
+            finally { _draggedMonitor = null; }
+        }
     }
-    private void MonitorCard_Drop(object sender, DragEventArgs e)
+    private async void MonitorCard_Drop(object sender, DragEventArgs e)
     {
-        if (_draggedMonitor is null || sender is not FrameworkElement targetElement || targetElement.DataContext is not MonitorViewModel target || target == _draggedMonitor) return;
-        var from = _monitorOrder.IndexOf(_draggedMonitor.StableId); var to = _monitorOrder.IndexOf(target.StableId);
-        if (from >= 0 && to >= 0) { _monitorOrder.RemoveAt(from); _monitorOrder.Insert(to, _draggedMonitor.StableId); ConfigureMonitorView(); }
-        _draggedMonitor = null;
+        var source = e.Data.GetData(typeof(MonitorViewModel)) as MonitorViewModel;
+        try
+        {
+            if (source is null || sender is not FrameworkElement targetElement || targetElement.DataContext is not MonitorViewModel target || target == source) return;
+            var from = _monitorOrder.IndexOf(source.StableId); var to = _monitorOrder.IndexOf(target.StableId);
+            if (from >= 0 && to >= 0)
+            {
+                _monitorOrder.RemoveAt(from); _monitorOrder.Insert(to, source.StableId); ConfigureMonitorView();
+                try { await _monitorPreferences.SaveOrderAsync(_monitorOrder); }
+                catch (Exception ex) { _viewModel.ReportStatus($"显示器顺序未保存：{ex.Message}"); await AppLogger.ErrorAsync("Monitor order save failed", ex); }
+            }
+        }
+        finally { _draggedMonitor = null; }
     }
 }
