@@ -25,7 +25,7 @@ public sealed class PeerLink : IAsyncDisposable
     private const int MaxPairingAttempts = 3;
     private const int ConnectTimeoutMs = 5000;
     private const int WriteTimeoutMs = 5000;
-    private const int MaxChunkBytes = 256 * 1024;
+    private const int MaxChunkBytes = 64 * 1024;
     private const long MaxTotalFileBytes = 512L * 1024 * 1024;
     private const int MaxFileCount = 200;
     private const int OfferTimeoutSeconds = 90;
@@ -48,7 +48,8 @@ public sealed class PeerLink : IAsyncDisposable
 
     private readonly PeerSettingsService _settingsService;
     private readonly PeerIdentity _identity;
-    private readonly SemaphoreSlim _sendGate = new(1, 1);
+    private readonly PeerWriteScheduler _sendGate = new();
+    internal (PeerWriteWaitStats Priority, PeerWriteWaitStats Normal) WriteWaitStats => _sendGate.GetWaitStats();
     private TcpListener? _listener;
     private CancellationTokenSource? _lifetime;
     private volatile PeerSession? _session;
@@ -77,7 +78,7 @@ public sealed class PeerLink : IAsyncDisposable
     /// 对端要发文件时由界面决定收不收（后台线程调用，实现自己负责切回 UI 线程）。
     public Func<FileOffer, Task<bool>>? OfferHandler { get; set; }
     public event Action<IReadOnlyList<string>>? FilesReceived;
-    /// 发送端进行中的进度，只报"等待对端接收…"和整数百分比（每个 256KB 块都刷一次太吵）。
+    /// 发送端进行中的进度，只报"等待对端接收…"和整数百分比。
     /// 终态不在这里发，由调用方拿到返回值后自己写，失败原因走 LastError。
     public event Action<string>? SendProgress;
     /// 接收端进度，和 SendProgress 对称：等待确认没有文案，一有字节进来就报百分比，收完报总量。
@@ -741,9 +742,10 @@ public sealed class PeerLink : IAsyncDisposable
         var entered = false;
         try
         {
-            await _sendGate.WaitAsync(timeout.Token);
+            await _sendGate.WaitAsync(type, timeout.Token).ConfigureAwait(false);
             entered = true;
-            await FrameCodec.WriteAsync(stream, type, body, timeout.Token);
+            timeout.Token.ThrowIfCancellationRequested();
+            await FrameCodec.WriteAsync(stream, type, body, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {

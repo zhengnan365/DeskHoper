@@ -165,8 +165,8 @@ internal static class NetworkReliabilityTests
             Check(await b.ConnectAsync("127.0.0.1", null, a.Port), "再次手动连接须免配对");
             // 即使另一个写入一直持有 gate，排队写也应超时退出并退休旧会话。
             var stalledSession = Session(b);
-            var sendGate = (SemaphoreSlim)typeof(PeerLink).GetField("_sendGate", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(b)!;
-            await sendGate.WaitAsync();
+            var sendGate = (PeerWriteScheduler)typeof(PeerLink).GetField("_sendGate", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(b)!;
+            await sendGate.WaitAsync(FrameType.FileChunk);
             try
             {
                 Check(!await b.SendTextAsync("blocked-write").WaitAsync(TimeSpan.FromSeconds(7)), "等待发送 gate 必须有超时");
